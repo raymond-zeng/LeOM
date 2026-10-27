@@ -30,6 +30,16 @@ def seed_all(seed: int) -> torch.Generator:
     return torch.Generator().manual_seed(seed)
 
 
+def save_atomic(obj, path) -> Path:
+    """torch.save through a temp file and a rename: a job killed mid-save
+    leaves the previous file intact."""
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    torch.save(obj, tmp)
+    tmp.replace(path)
+    return path
+
+
 def run_tag(**fields) -> str:
     """`k1v1_k2v2...` in insertion order; floats keep their short repr."""
     return '_'.join(f'{k}{v}' for k, v in fields.items())

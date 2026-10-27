@@ -14,6 +14,10 @@ Measures (every --eval-every): pi's imagined reach rate by hop length (sets
 the option model's hop length), per-anchor Spearman of each distance against
 data-time offsets, IDM accuracy, and whether ensemble disagreement tracks the
 true rollout error at each horizon.
+
+At each eval it writes <out>.pt (latest), a kept <out>.step<N>.pt, and
+<out>.state.pt (latest optimizer state, Hilbert target, RNG): rerunning the
+same command resumes from it, or exits if training finished.
 """
 
 import argparse
@@ -21,7 +25,7 @@ from pathlib import Path
 
 import torch
 
-from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, seed_all
+from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_atomic, seed_all
 from leom.controller import HeadController
 from leom.data import LatentBuffer
 from leom.distance import HilbertTrainer, data_qrl_step
@@ -145,12 +149,29 @@ def main():
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
     hil = HilbertTrainer(heads['hilbert']) if 'hilbert' in heads else None
     eps = args.eps_q * buf.consecutive_gap(0.5)
+    out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    state_path = out.with_name(f'{out.stem}.state.pt')
+    parts = {'opt': opt, 'sched': sched, 'dual': dual, 'dual_opt': dual_opt, **heads}
+    if hil is not None:
+        parts['hilbert_target'] = hil.target
+    start = 1
+    if state_path.exists():  # rerun after a timed-out job: continue from the last eval
+        st = torch.load(state_path, map_location=dev, weights_only=True)
+        for k, m in parts.items():
+            m.load_state_dict(st[k])
+        gen.set_state(st['gen'])
+        start = st['step'] + 1
+        if start > args.steps:
+            print(f'[heads] {out} already trained ({st["step"]} steps)')
+            return
+        print(f'[heads] resuming at step {start}')
     tag = run_tag(frac=args.frac, s=args.seed)
     log = CSVLog(results_dir(args.task) / f'heads_{tag}.csv')
     print(f'[heads] {names} D={D} A={A} rows={len(buf)} eps={eps:.4f} {reg.describe()}')
 
     fs = buf.frameskip
-    for step in range(1, args.steps + 1):
+    for step in range(start, args.steps + 1):
         for m in heads.values():
             m.train()
         rows = buf.sample_rows(args.batch, 2, 1, gen)
@@ -201,13 +222,15 @@ def main():
                     row.update(uncertainty_tracks_error(ll, heads['ensemble'], val, gen=gen))
             print(f'[heads {step}] {fmt(row)}')
             log.write(**row)
-            out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
-            out.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({
+            ck = {
                 'names': names, 'cfg': cfg, 'latent_dim': D, 'block_dim': A,
                 'state': {k: m.state_dict() for k, m in heads.items()},
                 'eps': eps, 'frameskip': fs, 'args': vars(args),
-            }, out)
+            }
+            save_atomic(ck, out)  # latest, read by later stages
+            save_atomic(ck, out.with_name(f'{out.stem}.step{step}.pt'))  # kept
+            save_atomic({'step': step, 'gen': gen.get_state(),
+                         **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 
 if __name__ == '__main__':

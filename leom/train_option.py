@@ -13,6 +13,10 @@ controller swap, before any re-learning).
 Controller swap (Phase 3's signature test): train with one controller, then
     --init runs/pusht/option.pt --controller weak --weak-cap 0.5
 re-learns only the option model and d_H in imagination, with no new data.
+
+After each round it writes <out>.pt (latest), a kept <out>.round<N>.pt, the
+planner's pairs, and <out>.state.pt (latest optimizer state, RNG): rerunning
+the same command resumes after the last finished round.
 """
 
 import argparse
@@ -20,7 +24,7 @@ from pathlib import Path
 
 import torch
 
-from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, seed_all
+from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_atomic, seed_all
 from leom.controller import Weakened, make_controller
 from leom.data import LatentBuffer
 from leom.distance import make_cost
@@ -165,12 +169,29 @@ def main():
         dH.train()
         return row
 
-    if args.init:
+    out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    state_path = out.with_name(f'{out.stem}.state.pt')
+    parts = {'option_model': om, 'dH': dH, 'opt': opt, 'dual': dual, 'dual_opt': dual_opt}
+    pools, step, u_max, start = [], 0, float('inf'), 1
+    if state_path.exists():  # rerun after a timed-out job: continue after the last round
+        st = torch.load(state_path, map_location=dev, weights_only=True)
+        for k, m in parts.items():
+            m.load_state_dict(st[k])
+        gen.set_state(st['gen'])
+        step, u_max, start = st['step'], st['u_max'], st['round'] + 1
+        if start > args.rounds:
+            print(f'[option] {out} already trained ({st["round"]} rounds)')
+            return
+        pk = torch.load(out.with_suffix('.pairs.pt'), map_location=dev, weights_only=True)
+        pairs.z, pairs.a, pairs.c = pk['z'], pk['a'], pk['c']
+        # the replay window of older hop pools is not saved: it refills over --keep-pools rounds
+        print(f'[option] resuming at round {start}')
+    elif args.init:
         evaluate(0, 0, {'note': 'after swap, before re-learning'})
 
-    pools, step, u_max = [], 0, float('inf')
     pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096)
-    for rnd in range(1, args.rounds + 1):
+    for rnd in range(start, args.rounds + 1):
         new = generate_hops(ll, pi, buf, proposal, args.pool, T, eps, unc, gen=gen,
                             pairs=pairs, pair_frac=args.pair_frac)
         if unc is not None and rnd == 1:
@@ -197,15 +218,17 @@ def main():
             'masked_frac': 1 - keep.float().mean().item(), 'pairs': len(pairs),
             'imagined_episode_success': im, 'u_max': u_max,
         })
-        out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
-        out.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({
+        ck = {
             'option_model': om.state_dict(), 'dH': dH.state_dict(),
             'cfg': {'latent_dim': D, 'hidden': args.hidden, 'n_modes': args.n_modes,
                     'T_max': T, 'eps': eps, 'u_max': u_max},
             'args': vars(args),
-        }, out)
-        torch.save({'z': pairs.z, 'a': pairs.a, 'c': pairs.c}, out.with_suffix('.pairs.pt'))
+        }
+        save_atomic(ck, out)  # latest, read by evaluate
+        save_atomic(ck, out.with_name(f'{out.stem}.round{rnd}.pt'))  # kept
+        save_atomic({'z': pairs.z, 'a': pairs.a, 'c': pairs.c}, out.with_suffix('.pairs.pt'))
+        save_atomic({'step': step, 'round': rnd, 'u_max': u_max, 'gen': gen.get_state(),
+                     **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 
 def load_option(path, device='cpu'):

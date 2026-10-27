@@ -25,6 +25,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from leom.common import save_atomic
+
 logger = logging.getLogger(__name__)
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -288,5 +290,5 @@ def save_lewm(model: nn.Module, cfg: dict, out_dir: str | Path,
               filename: str = 'weights.pt'):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), out / filename)
+    save_atomic(model.state_dict(), out / filename)
     (out / 'config.json').write_text(json.dumps(cfg, indent=2))

@@ -19,8 +19,9 @@ exponential horizon weights) and --context-noise adds noise on context
 latents. At most four tunable weights may reach the encoder (checked).
 
 Writes <out>/config.json + weights.pt (loadable by `--lewm <out>` everywhere)
-and <out>/heads.pt, plus train_state.pt each epoch: rerunning the same command
-resumes from it (or exits if training finished), so SLURM jobs can be resubmitted.
+and <out>/heads.pt after every epoch, a kept copy weights_epNNN.pt every
+--keep-every epochs, and train_state.pt (latest optimizer, schedule and step):
+rerunning the same command resumes from it, or exits if training finished.
 Defaults follow LeWM's own recipe (le-wm config/train/lewm.yaml): 100 epochs,
 batch 128, AdamW lr 5e-5, weight decay 1e-3, SIGReg 0.09, bf16, clip 1.0.
 """
@@ -32,7 +33,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from leom.common import CSVLog, fmt, pick_device, seed_all
+from leom.common import CSVLog, fmt, pick_device, save_atomic, seed_all
 from leom.heads import InverseDynamicsHead, QuasimetricHead
 from leom.losses import LossRegistry, QRLDual, centered, lore_weights, qrl_loss
 from leom.lowlevel import build_lewm, embed, lewm_config, preprocess, resolve_checkpoint, save_lewm
@@ -116,6 +117,7 @@ def main():
     ap.add_argument('--w-dist', type=float, default=0.01)
     ap.add_argument('--w-rollout', type=float, default=1.0)
     ap.add_argument('--epochs', type=int, default=100)
+    ap.add_argument('--keep-every', type=int, default=10, help='also keep weights_epNNN.pt every N epochs (0: never)')
     ap.add_argument('--batch', type=int, default=128)
     ap.add_argument('--lr', type=float, default=5e-5)
     ap.add_argument('--head-lr', type=float, default=3e-4)
@@ -206,10 +208,10 @@ def main():
             if step >= total:
                 break
         save_lewm(model, cfg, out)
-        torch.save({k: m.state_dict() for k, m in heads.items()}, out / 'heads.pt')
-        tmp = state_path.with_suffix('.tmp')  # rename, so a kill mid-save keeps the last state
-        torch.save({'step': step, 'epoch': epoch + 1, **{k: m.state_dict() for k, m in parts.items()}}, tmp)
-        tmp.rename(state_path)
+        if args.keep_every and (epoch + 1) % args.keep_every == 0:
+            save_lewm(model, cfg, out, f'weights_ep{epoch + 1:03d}.pt')
+        save_atomic({k: m.state_dict() for k, m in heads.items()}, out / 'heads.pt')
+        save_atomic({'step': step, 'epoch': epoch + 1, **{k: m.state_dict() for k, m in parts.items()}}, state_path)
         if step >= total:
             break
 

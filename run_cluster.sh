@@ -8,7 +8,9 @@
 #              LEWM=scratch ./run_cluster.sh lewm encode heads option eval
 #   <run dir>  any trained LeWM, e.g. LEWM=runs/pusht/lowlevel_idm
 # Once trained the low level is frozen: the option model describes pi inside a fixed model.
-# Each stage is idempotent on its outputs and `lewm` resumes, so a timed-out job can be resubmitted.
+# Training stages (lewm, heads, option, lowlevel) keep snapshots plus their latest optimizer state,
+# resume when rerun and skip once finished, so a timed-out job can be resubmitted unchanged
+# (eval reruns in full). Delete a run's *.state.pt / train_state.pt to retrain it.
 # Everything stays in this folder: data/ (datasets, checkpoints), latents/, runs/, results/.
 set -euo pipefail
 cd "$(dirname "$0")"
