@@ -1,0 +1,222 @@
+"""Phase 2 (critical path): the option model of the controller, in imagination.
+
+    uv run python -m leom.train_option --task pusht --latents latents/pusht.pt \
+        --heads runs/pusht/heads.pt --out runs/pusht/option
+
+Stage 1 (LeWM + pi from train_heads) is frozen. Each round generates a pool
+of imagined hops (dataset start windows, proposal commands, plus the (state,
+command) pairs the planner searched while running inside the model), then
+trains O(z, c) -> (landing, tau, p) and d_H on it. Calibration on held-out
+imagined hops is reported at every eval (and is the step-0 row after a
+controller swap, before any re-learning).
+
+Controller swap (Phase 3's signature test): train with one controller, then
+    --init runs/pusht/option.pt --controller weak --weak-cap 0.5
+re-learns only the option model and d_H in imagination, with no new data.
+"""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, seed_all
+from leom.controller import Weakened, make_controller
+from leom.data import LatentBuffer
+from leom.distance import make_cost
+from leom.heads import OptionModel, QuasimetricHead
+from leom.hops import SOURCES, CommandProposal, PairPool, generate_hops
+from leom.losses import LossRegistry, QRLDual
+from leom.lowlevel import load_lewm
+from leom.metrics import anchor_candidates, per_anchor_spearman, reliability
+from leom.planner import CommandPlanner, HierAgent, PlannerConfig, imagined_episodes
+from leom.stage2 import dH_step, evaluate_option_model, label_mask, option_step
+from leom.tasks import TASKS
+from leom.train_heads import load_heads
+
+
+def build_controller(args, ll, heads, buf):
+    ctrl = make_controller(
+        'head' if args.controller == 'weak' else args.controller, ll, heads.get('controller'),
+        **({'samples': args.cem_samples, 'iters': args.cem_iters, 'horizon': args.cem_horizon}
+           if 'cem' in args.controller else {}),
+    )
+    if args.controller == 'weak':
+        dims = [int(d) for d in args.weak_disable.split(',') if d]
+        ctrl = Weakened(ctrl, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
+                        buf.action_mean, buf.action_std)
+    return ctrl
+
+
+@torch.no_grad()
+def ladder_eval(heads, val, buf_ngc, gen, n_anchor=128, n_cand=32):
+    """Per-anchor Spearman of every rung against data-time offsets, plus the
+    asymmetry of the directed rungs (|d(a,b) - d(b,a)| / mean d)."""
+    r, cand, offs = anchor_candidates(val, n_anchor, n_cand, gen=gen)
+    za = val.z[r].repeat_interleave(n_cand, 0)
+    zc = val.z[cand].flatten(0, 1)
+    out = {}
+    for name in ('l2', 'hilbert', 'qrl', 'dH', 'ngc'):
+        if name in ('hilbert', 'qrl', 'dH') and name not in heads:
+            continue
+        if name == 'ngc' and buf_ngc is None:
+            continue
+        cost = buf_ngc if name == 'ngc' else make_cost(name, heads)
+        d = cost(za, zc).view(n_anchor, n_cand)
+        out[f'spearman_{name}'] = per_anchor_spearman(d, offs.float())
+        if name in ('qrl', 'dH'):
+            back = cost(zc, za).view(n_anchor, n_cand)
+            out[f'asym_{name}'] = ((d - back).abs().mean() / d.mean().clamp(min=1e-8)).item()
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--task', default='pusht', choices=sorted(TASKS))
+    ap.add_argument('--latents', required=True)
+    ap.add_argument('--heads', required=True, help='train_heads checkpoint (pi, d_psi, ensemble)')
+    ap.add_argument('--lewm')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--init', help='option checkpoint to start from (controller swap)')
+    ap.add_argument('--frac', type=float, default=1.0)
+    # controller
+    ap.add_argument('--controller', default='head', choices=('head', 'cem', 'head+cem', 'weak'))
+    ap.add_argument('--weak-cap', type=float, default=None, help='max per-step action norm (normalised)')
+    ap.add_argument('--weak-disable', default='', help='env action dims to pin at raw 0, e.g. "1"')
+    ap.add_argument('--cem-samples', type=int, default=64)
+    ap.add_argument('--cem-iters', type=int, default=2)
+    ap.add_argument('--cem-horizon', type=int, default=3)
+    # hops
+    ap.add_argument('--T-max', type=int, default=8, help='predictor steps; keep within accurate rollouts')
+    ap.add_argument('--eps', type=float, default=None, help='default: from the heads checkpoint')
+    ap.add_argument('--pool', type=int, default=100_000, help='hops per round')
+    ap.add_argument('--rounds', type=int, default=10)
+    ap.add_argument('--steps-per-round', type=int, default=4000)
+    ap.add_argument('--keep-pools', type=int, default=3, help='rounds of hops kept for training')
+    ap.add_argument('--u-max-q', type=float, default=0.9,
+                    help='mask hops above this quantile of summed disagreement (1 = keep all)')
+    ap.add_argument('--pair-frac', type=float, default=0.3)
+    ap.add_argument('--coverage-episodes', type=int, default=256)
+    ap.add_argument('--coverage-steps', type=int, default=30)
+    # models
+    ap.add_argument('--n-modes', type=int, default=1)
+    ap.add_argument('--hidden', type=int, default=1024)
+    ap.add_argument('--batch', type=int, default=1024)
+    ap.add_argument('--lr', type=float, default=3e-4)
+    ap.add_argument('--w-tau', type=float, default=0.1)
+    ap.add_argument('--fail-penalty', type=float, default=5.0)
+    ap.add_argument('--qrl-margin', type=float, default=None, help='default 4 x T_max')
+    ap.add_argument('--ngc', action='store_true', help='include NGC in the ladder eval')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--device', default='auto')
+    args = ap.parse_args()
+
+    gen = seed_all(args.seed)
+    dev = pick_device(args.device)
+    task = TASKS[args.task]
+    buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
+    val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
+    heads, hck = load_heads(args.heads, dev)
+    eps = args.eps or hck['eps']
+    T = args.T_max
+    pi = build_controller(args, ll, heads, buf)
+    ens = heads.get('ensemble')
+    unc = ens.disagreement if ens is not None and args.u_max_q < 1 else None
+
+    D = buf.latent_dim
+    om = OptionModel(D, hidden=args.hidden, n_modes=args.n_modes).to(dev)
+    dH = QuasimetricHead(D).to(dev)
+    if args.init:
+        ck = torch.load(args.init, map_location=dev, weights_only=False)
+        om.load_state_dict(ck['option_model'])
+        dH.load_state_dict(ck['dH'])
+    reg = LossRegistry().add('option', 1.0, False).add('dH', 1.0, False).check_cap()
+    opt = torch.optim.AdamW(list(om.parameters()) + list(dH.parameters()), lr=args.lr, weight_decay=1e-4)
+    dual = QRLDual().to(dev)
+    dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
+    margin = args.qrl_margin or 4.0 * T
+
+    proposal = CommandProposal(buf, T)
+    pairs = PairPool()
+    val_prop = CommandProposal(val, T, weights={**CommandProposal.DEFAULT_WEIGHTS, 'planner': 0})
+    val_hops = generate_hops(ll, pi, val, val_prop, 8192, T, eps, unc, gen=gen)
+    ngc = make_cost('ngc', buffer=buf) if args.ngc else None
+    tag = run_tag(ctrl=args.controller, T=T, frac=args.frac, s=args.seed)
+    log = CSVLog(results_dir(args.task) / f'option_{tag}.csv')
+    print(f'[option] D={D} T_max={T} eps={eps:.4f} controller={args.controller} '
+          f'val imagined success={val_hops.success.float().mean():.3f} {reg.describe()}')
+
+    def evaluate(step, rnd, extra=None):
+        om.eval()
+        dH.eval()
+        with torch.no_grad():
+            row = {'step': step, 'round': rnd, **evaluate_option_model(om, val_hops)}
+            p = torch.sigmoid(om(val_hops.z0, val_hops.command)['p_logit'])
+            for i, s in enumerate(SOURCES):
+                m = val_hops.source == i
+                if m.sum() > 50:
+                    row[f'ece_{s}'] = reliability(p[m], val_hops.success[m])[0]
+            row.update(ladder_eval({**heads, 'dH': dH}, val, ngc, gen))
+        row.update(extra or {})
+        print(f'[option {step}] {fmt(row)}')
+        log.write(**row)
+        om.train()
+        dH.train()
+        return row
+
+    if args.init:
+        evaluate(0, 0, {'note': 'after swap, before re-learning'})
+
+    pools, step, u_max = [], 0, float('inf')
+    pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096)
+    for rnd in range(1, args.rounds + 1):
+        new = generate_hops(ll, pi, buf, proposal, args.pool, T, eps, unc, gen=gen,
+                            pairs=pairs, pair_frac=args.pair_frac)
+        if unc is not None and rnd == 1:
+            u_max = float(new.unc.quantile(args.u_max_q))
+        pools = (pools + [new])[-args.keep_pools:]
+        hops = pools[0]
+        for p in pools[1:]:
+            hops = hops.cat(p)
+        keep = label_mask(hops, u_max)
+        for _ in range(args.steps_per_round):
+            step += 1
+            idx = torch.randint(len(hops), (args.batch,), generator=gen).to(dev)
+            st = option_step(om, opt, hops, idx, keep, args.w_tau)
+            st.update(dH_step(dH, dual, opt, dual_opt, hops, idx, buf, T, args.fail_penalty,
+                              gen, margin=margin))
+        # coverage: run the hierarchy inside the frozen model, harvest where it searched
+        om.eval()
+        dH.eval()
+        planner = CommandPlanner(om, make_cost('dH', {'dH': dH}), buf.z, pcfg)
+        agent = HierAgent(ll, pi, om, planner, proposal=proposal, pairs=pairs)
+        im = imagined_episodes(ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen)
+        evaluate(step, rnd, {
+            **st, 'pool_success': new.success.float().mean().item(),
+            'masked_frac': 1 - keep.float().mean().item(), 'pairs': len(pairs),
+            'imagined_episode_success': im, 'u_max': u_max,
+        })
+        out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
+        out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            'option_model': om.state_dict(), 'dH': dH.state_dict(),
+            'cfg': {'latent_dim': D, 'hidden': args.hidden, 'n_modes': args.n_modes,
+                    'T_max': T, 'eps': eps, 'u_max': u_max},
+            'args': vars(args),
+        }, out)
+        torch.save({'z': pairs.z, 'a': pairs.a, 'c': pairs.c}, out.with_suffix('.pairs.pt'))
+
+
+def load_option(path, device='cpu'):
+    ck = torch.load(path, map_location='cpu', weights_only=False)
+    c = ck['cfg']
+    om = OptionModel(c['latent_dim'], hidden=c['hidden'], n_modes=c['n_modes'])
+    om.load_state_dict(ck['option_model'])
+    dH = QuasimetricHead(c['latent_dim'])
+    dH.load_state_dict(ck['dH'])
+    return om.to(device).eval(), dH.to(device).eval(), c
+
+
+if __name__ == '__main__':
+    main()

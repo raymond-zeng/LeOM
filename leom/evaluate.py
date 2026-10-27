@@ -1,0 +1,299 @@
+"""Closed-loop evaluation in stable-worldmodel environments.
+
+    uv run python -m leom.evaluate --task pusht --method hier \
+        --latents latents/pusht.pt --heads runs/pusht/heads.pt \
+        --option runs/pusht/option.pt --goal-offset 100 --budget 200
+
+Methods (one agent interface, see planner.py):
+  hier    ours: command search scored on predicted landings, certified hops
+  pi      the controller aimed straight at the goal (amortized flat arm)
+  cem     flat CEM in the world model toward the goal, ladder terminal cost
+  oracle  Phase 0 ceiling: true future latents as subgoals every --spacing blocks
+  hops    single-hop probe: pi commanded --goal-offset steps ahead with budget
+          offset + margin blocks; with --option, reports the option model's
+          calibration against simulator resets (Phase 2 measure)
+
+Episodes start from dataset states, goal = the state --goal-offset env steps
+later (LeWM's protocol). Perturbations: --action-noise (fraction of action
+std, every step) and --displace T:M (PushT: block moved M units at step T).
+Results append to results/<task>/eval.csv; executed hops can be saved for
+real-hop fine-tuning with --save-hops.
+"""
+
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from leom.common import CSVLog, fmt, pick_device, results_dir, seed_all
+from leom.controller import HeadController, ModelCEMController, Weakened
+from leom.data import LatentBuffer
+from leom.distance import make_cost
+from leom.lowlevel import Window, load_lewm
+from leom.planner import CommandPlanner, FlatAgent, HierAgent, OracleAgent, PlannerConfig
+from leom.stage2 import finetune_on_real_hops
+from leom.tasks import TASKS
+from leom.train_heads import load_heads
+from leom.train_option import load_option
+
+
+class LatentPolicy:
+    """stable-worldmodel policy: encodes frames, keeps the predictor window,
+    asks the agent for one action block every `frameskip` env steps and
+    replays it in raw units."""
+
+    type = 'leom'
+
+    def __init__(self, lowlevel, agent, action_mean, action_std, device,
+                 reset_kw=None, action_noise=0.0, displace=None, seed=0,
+                 finetune=None):
+        self.ll, self.agent, self.dev = lowlevel, agent, device
+        self.mean, self.std = action_mean.cpu().numpy(), action_std.cpu().numpy()
+        self.fs = lowlevel.frameskip
+        self.reset_kw = reset_kw or {}
+        self.action_noise = action_noise
+        self.displace = displace
+        self.rng = np.random.default_rng(seed)
+        self.finetune = finetune
+        self.encoded = 0
+        self.env = None
+
+    def set_env(self, env):
+        self.env = env
+        self.n = env.num_envs
+        self.window = None
+        self.t = 0
+
+    def _encode(self, pix):
+        self.encoded += len(pix)
+        return self.ll.encode(np.ascontiguousarray(pix))
+
+    def get_action(self, info, **kw):
+        n, a_dim = self.n, len(self.mean)
+        if self.window is None:
+            self.window = Window.single(self._encode(info['pixels'][:, -1]), self.ll.action_dim)
+            self.z_first = self.window.last
+            self.goal = self._encode(info['goal'][:, -1])
+            self.agent.reset(n, self.dev, **self.reset_kw)
+        elif self.t % self.fs == 0:
+            z = self._encode(info['pixels'][:, -1])
+            self.window = self.window.push(self.block, z, self.ll.history_size)
+        if self.t % self.fs == 0:
+            with torch.no_grad():
+                self.block = self.agent.act(self.window, self.goal)
+            raw = self.block.view(n, self.fs, a_dim).cpu().numpy() * self.std + self.mean
+            self.raw = raw
+            if self.finetune is not None:
+                self.finetune(self.agent)
+        a = self.raw[:, self.t % self.fs].copy()
+        if self.action_noise:
+            a += self.action_noise * self.std * self.rng.standard_normal(a.shape)
+        if self.displace and self.t == self.displace[0]:
+            displace_pusht(self.env, self.displace[1], self.rng)
+        self.t += 1
+        return a.astype(np.float32).reshape(self.env.action_space.shape)
+
+
+def displace_pusht(envpool, magnitude, rng):
+    for e in envpool.envs:
+        u = e.unwrapped
+        st = u._get_obs()
+        ang = rng.uniform(0, 2 * np.pi)
+        st[2:4] += magnitude * np.array([np.cos(ang), np.sin(ang)])
+        u._set_state(st)
+
+
+def eval_starts(dataset, n, goal_offset, seed):
+    """LeWM's protocol: random dataset rows with room for the goal offset."""
+    names = set(dataset.column_names) | set(getattr(dataset, '_schema_names', ()))
+    col = 'episode_idx' if 'episode_idx' in names else 'ep_idx'
+    ep = dataset.get_col_data(col)
+    step = dataset.get_col_data('step_idx')
+    ids, inv = np.unique(ep, return_inverse=True)
+    length = np.zeros(len(ids), dtype=int)
+    np.maximum.at(length, inv, step + 1)
+    valid = np.nonzero(step <= length[inv] - goal_offset - 1)[0]
+    rng = np.random.default_rng(seed)
+    pick = np.sort(valid[rng.choice(len(valid), size=n, replace=False)])
+    return ep[pick].tolist(), step[pick].tolist()
+
+
+@torch.no_grad()
+def oracle_latents(lowlevel, dataset, episodes, starts, goal_offset):
+    chunk = dataset.load_chunk(np.array(episodes), np.array(starts),
+                               np.array(starts) + goal_offset + 1)
+    out = []
+    for c in chunk:
+        pix = c['pixels'][::lowlevel.frameskip]
+        if (len(c['pixels']) - 1) % lowlevel.frameskip:
+            pix = torch.cat([torch.as_tensor(pix), torch.as_tensor(c['pixels'][-1:])])
+        out.append(lowlevel.encode(pix))
+    L = min(len(o) for o in out)
+    return torch.stack([o[:L] for o in out])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--task', default='pusht', choices=sorted(TASKS))
+    ap.add_argument('--method', default='hier', choices=('hier', 'pi', 'cem', 'oracle', 'hops'))
+    ap.add_argument('--lewm')
+    ap.add_argument('--dataset')
+    ap.add_argument('--latents', required=True, help='for action stats and the command bank')
+    ap.add_argument('--frac', type=float, default=1.0,
+                    help='data fraction the models were trained on; bank and NGC graph use the same episodes')
+    ap.add_argument('--heads', help='train_heads checkpoint (pi, d_psi, hilbert)')
+    ap.add_argument('--option', help='train_option checkpoint (option model, d_H)')
+    ap.add_argument('--num-eval', type=int, default=50)
+    ap.add_argument('--goal-offset', type=int, default=25, help='env steps')
+    ap.add_argument('--budget', type=int, default=50, help='env steps')
+    ap.add_argument('--seed', type=int, default=0)
+    # planning
+    ap.add_argument('--cost', default='dH', choices=('l2', 'qrl', 'hilbert', 'dH', 'ngc'))
+    ap.add_argument('--score', default='landing', choices=('landing', 'commanded'))
+    ap.add_argument('--search', default='unconstrained', choices=('unconstrained', 'restricted'),
+                    help='restricted: commands from dataset continuations only (Phase 2 gate partner)')
+    ap.add_argument('--n-hops', type=int, default=3)
+    ap.add_argument('--samples', type=int, default=256)
+    ap.add_argument('--p-hi', type=float, default=0.8)
+    ap.add_argument('--p-lo', type=float, default=0.4)
+    ap.add_argument('--no-fallback', action='store_true', help='pi only, no tier-3 search')
+    ap.add_argument('--cem-horizon', type=int, default=5)
+    ap.add_argument('--cem-samples', type=int, default=300)
+    ap.add_argument('--cem-iters', type=int, default=30)
+    ap.add_argument('--weak-cap', type=float, default=None, help='controller swap: weakened pi')
+    ap.add_argument('--weak-disable', default='')
+    ap.add_argument('--spacing', type=int, default=2, help='oracle subgoal spacing, blocks')
+    ap.add_argument('--margin', type=int, default=2)
+    # perturbations, fine-tuning, outputs
+    ap.add_argument('--action-noise', type=float, default=0.0)
+    ap.add_argument('--displace', help='T:M, PushT only')
+    ap.add_argument('--online-finetune', type=int, default=0,
+                    help='fine-tune the option model on real hops every N plans')
+    ap.add_argument('--save-hops')
+    ap.add_argument('--tag', default='')
+    ap.add_argument('--device', default='auto')
+    args = ap.parse_args()
+
+    if 'MUJOCO_GL' not in os.environ and torch.cuda.is_available():
+        os.environ['MUJOCO_GL'] = 'egl'
+    os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')  # headless pygame (PushT)
+    import stable_worldmodel as swm
+
+    seed_all(args.seed)
+    dev = pick_device(args.device)
+    task = TASKS[args.task]
+    ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
+    # same episode subset (and seed) the heads / option model were trained on
+    buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
+    heads = load_heads(args.heads, dev)[0] if args.heads else {}
+    om = dH = ocfg = None
+    if args.option:
+        om, dH, ocfg = load_option(args.option, dev)
+        heads['dH'] = dH
+    if args.method in ('hier', 'cem') and args.cost in ('qrl', 'hilbert', 'dH') and args.cost not in heads:
+        raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
+    eps = ocfg['eps'] if ocfg else buf.consecutive_gap(0.5) * 0.5
+    pi = HeadController(heads['controller']) if 'controller' in heads else None
+    if pi is not None and (args.weak_cap is not None or args.weak_disable):
+        dims = [int(d) for d in args.weak_disable.split(',') if d]
+        pi = Weakened(pi, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
+                      buf.action_mean, buf.action_std)
+    cost = make_cost(args.cost, heads, buf) if args.method in ('hier', 'cem') else None
+
+    reset_kw, finetune, agent = {}, None, None
+    dataset = swm.data.load_dataset(args.dataset or task['dataset'])
+    episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed)
+    if args.method == 'hier':
+        cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score,
+                            search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
+                            T_max=ocfg['T_max'], eps=eps, margin=args.margin,
+                            u_max=ocfg.get('u_max', float('inf')))
+        planner = CommandPlanner(om, cost, buf.z, cfg, buffer=buf,
+                                 support_cost=make_cost('l2') if args.cost == 'ngc' else None)
+        fallback = None if args.no_fallback else ModelCEMController(
+            ll, horizon=3, samples=64, iters=3, proposal=pi)
+        ens = heads.get('ensemble')
+        agent = HierAgent(ll, pi, om, planner, fallback,
+                          uncertainty=ens.disagreement if ens is not None else None)
+        if args.online_finetune:
+            opt = torch.optim.AdamW(om.parameters(), lr=1e-4)
+            seen = {'plans': 0}
+
+            def finetune(ag):
+                if ag.counts['plans'] - seen['plans'] >= args.online_finetune and ag.hops:
+                    seen['plans'] = ag.counts['plans']
+                    om.train()
+                    with torch.enable_grad():
+                        finetune_on_real_hops(om, opt, ag.real_hops(), steps=50, batch=256)
+                    om.eval()
+    elif args.method == 'pi':
+        agent = FlatAgent(pi)
+    elif args.method == 'cem':
+        term = cost
+        agent = FlatAgent(ModelCEMController(
+            ll, horizon=args.cem_horizon, samples=args.cem_samples, elites=30,
+            iters=args.cem_iters, cost=lambda z, c: term(z, c)))
+    elif args.method == 'oracle':
+        agent = OracleAgent(pi, args.spacing, eps, args.margin)
+        reset_kw = {'oracle': oracle_latents(ll, dataset, episodes, starts, args.goal_offset)}
+    elif args.method == 'hops':
+        agent = FlatAgent(pi)
+
+    displace = tuple(float(x) for x in args.displace.split(':')) if args.displace else None
+    if displace and task['displace'] != 'pusht':
+        raise SystemExit('--displace is implemented for pusht only')
+    policy = LatentPolicy(ll, agent, buf.action_mean, buf.action_std, dev, reset_kw,
+                          args.action_noise, (int(displace[0]), displace[1]) if displace else None,
+                          args.seed, finetune)
+    world = swm.World(task['env_name'], num_envs=args.num_eval, image_shape=(224, 224),
+                      max_episode_steps=2 * args.budget, **task['env_kwargs'])
+    world.set_policy(policy)
+
+    t0 = time.time()
+    res = world.evaluate(dataset=dataset, episodes_idx=episodes, start_steps=starts,
+                         goal_offset=args.goal_offset, eval_budget=args.budget,
+                         callables=task['callables'])
+    wall = time.time() - t0
+
+    row = {
+        'method': args.method, 'cost': args.cost if cost else '', 'score': args.score,
+        'goal_offset': args.goal_offset, 'budget': args.budget, 'num_eval': args.num_eval,
+        'seed': args.seed, 'action_noise': args.action_noise, 'displace': args.displace or '',
+        'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
+        'search': args.search if args.method == 'hier' else '',
+        'success_rate': float(res['success_rate']), 'eval_wall_s': wall,
+        'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,
+        # test-time memory: dataset latents the planner keeps (command bank), NGC graph nodes
+        'bank_rows': len(buf.z) if args.method == 'hier' else 0,
+        'ngc_nodes': len(cost.nodes) if hasattr(cost, 'nodes') else 0,
+    }
+    if isinstance(agent, HierAgent):
+        row.update({f'n_{k}': v for k, v in agent.counts.items()})
+        row['om_rows'] = agent.planner.om_rows
+        row.update(agent.real_calibration())
+        if args.save_hops and agent.real_hops() is not None:
+            h = agent.real_hops()
+            torch.save({k: getattr(h, k) for k in h.__dataclass_fields__}, args.save_hops)
+    if args.method == 'hops' and om is not None:
+        from leom.metrics import reliability
+
+        with torch.no_grad():
+            p = torch.sigmoid(om(policy.z_first, policy.goal)['p_logit'])
+        y = torch.as_tensor(res['episode_successes'], device=p.device)
+        row['sim_ece'] = reliability(p, y)[0]
+        row['pred_success'] = p.mean().item()
+    print(fmt(row))
+    CSVLog(results_dir(args.task) / 'eval.csv').write(**row)
+    out = results_dir(args.task) / 'episodes'
+    out.mkdir(exist_ok=True)
+    (out / f'{args.method}_{args.tag or "run"}_s{args.seed}.json').write_text(json.dumps({
+        'row': row, 'episode_successes': np.asarray(res['episode_successes']).astype(int).tolist(),
+        'episodes': episodes, 'starts': starts,
+    }, indent=1))
+
+
+if __name__ == '__main__':
+    main()

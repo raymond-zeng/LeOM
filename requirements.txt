@@ -1,0 +1,15 @@
+# pip install -r requirements.txt   (Python 3.12+)
+# Same versions as uv.lock, which is what the tests ran against.
+# torch: on Linux the default PyPI wheel is CUDA-enabled. If the cluster's driver
+# is older, install torch first from https://download.pytorch.org/whl/<cuXXX>.
+torch==2.14.1
+numpy==2.5.4
+scipy==1.18.1
+transformers==4.57.6          # must stay <5: the LeWM checkpoints use 4.x ViT key names
+stable-worldmodel==0.1.1
+opencv-python-headless==5.0.0.93
+imageio==2.38.1
+pygame==2.6.1
+pymunk==7.3.1
+shapely==2.2.0
+pytest==9.1.1

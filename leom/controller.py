@@ -1,0 +1,118 @@
+"""Goal-conditioned controllers pi(window, command) -> next action block.
+
+Which controller the option model describes is an open question in the plan
+(single-pass INTACT-style, iterative LePlanner-style, Hilbert-style, or
+LeWAM). `make_controller` keeps it a config choice: 'head' is the trained
+GoalActionHead, 'cem' needs no training, and the `Weakened` wrapper builds the
+deliberately weakened controllers for the swap experiment. Weakening acts on
+the controller's output, never on the environment, so the world model stays
+valid.
+"""
+
+import torch
+
+from leom.heads import GoalActionHead
+from leom.lowlevel import LowLevel, Window
+
+
+class Controller:
+    def __call__(self, window: Window, command: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class HeadController(Controller):
+    def __init__(self, head: GoalActionHead):
+        self.head = head
+
+    def __call__(self, window, command):
+        return self.head(window.last, command)
+
+
+class ModelCEMController(Controller):
+    """Short-horizon CEM in the frozen world model toward the command.
+
+    With `proposal` set it searches around that controller's open-loop
+    proposal instead of from zero: the plan's fallback for raw action-space
+    CEM, which collapsed to 3-8% on small human datasets.
+    """
+
+    def __init__(self, lowlevel: LowLevel, horizon=5, samples=256, elites=32,
+                 iters=4, init_std=1.0, proposal: Controller | None = None,
+                 cost=None, a_max=3.0):
+        self.ll = lowlevel
+        self.horizon, self.samples, self.elites, self.iters = horizon, samples, elites, iters
+        self.init_std = init_std
+        self.proposal = proposal
+        self.cost = cost or (lambda z, c: (z - c).pow(2).sum(-1))
+        self.a_max = a_max
+
+    @torch.no_grad()
+    def plan(self, window: Window, command: torch.Tensor):
+        B, A, H, S = window.z.size(0), self.ll.action_dim, self.horizon, self.samples
+        dev = window.z.device
+        mean = torch.zeros(B, H, A, device=dev)
+        if self.proposal is not None:
+            w = window
+            for t in range(H):
+                mean[:, t] = self.proposal(w, command)
+                w = self.ll.step(w, mean[:, t])
+        std = torch.full_like(mean, self.init_std)
+        cmd = command.repeat_interleave(S, 0)
+        rep = window.repeat(S)
+        best = mean
+        for _ in range(self.iters):
+            acts = mean[:, None] + std[:, None] * torch.randn(B, S, H, A, device=dev)
+            acts = acts.clamp(-self.a_max, self.a_max)
+            acts[:, 0] = mean  # keep the incumbent
+            w = rep
+            flat = acts.flatten(0, 1)
+            run = torch.zeros(B * S, device=dev)
+            for t in range(H):
+                w = self.ll.step(w, flat[:, t])
+                run = run + self.cost(w.last, cmd)  # every step, so it holds
+            cost = run.view(B, S)
+            top = cost.topk(self.elites, dim=1, largest=False).indices
+            el = acts.gather(1, top[..., None, None].expand(-1, -1, H, A))
+            mean, std = el.mean(1), el.std(1).clamp(min=0.05)
+            best = el[:, 0]
+        return best
+
+    def __call__(self, window, command):
+        return self.plan(window, command)[:, 0]
+
+
+class Weakened(Controller):
+    """Caps per-env-step action magnitude and/or disables env action dims.
+
+    Works in normalised units; a disabled raw dim is pinned to the normalised
+    value of raw 0, i.e. -mean / std.
+    """
+
+    def __init__(self, base: Controller, frameskip: int, env_action_dim: int,
+                 max_norm: float | None = None, disabled_dims=(),
+                 action_mean=None, action_std=None):
+        self.base = base
+        self.fs, self.ad = frameskip, env_action_dim
+        self.max_norm = max_norm
+        self.disabled = list(disabled_dims)
+        if self.disabled:
+            self.zero = (-action_mean / action_std)[self.disabled]
+
+    def __call__(self, window, command):
+        a = self.base(window, command).view(-1, self.fs, self.ad).clone()
+        if self.max_norm is not None:
+            n = a.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            a = a * (self.max_norm / n).clamp(max=1.0)
+        if self.disabled:
+            a[..., self.disabled] = self.zero.to(a)
+        return a.flatten(1)
+
+
+def make_controller(kind: str, lowlevel: LowLevel, head=None, **kw) -> Controller:
+    if kind == 'head':
+        return HeadController(head)
+    if kind == 'cem':
+        return ModelCEMController(lowlevel, **kw)
+    if kind == 'head+cem':
+        return ModelCEMController(lowlevel, proposal=HeadController(head), **kw)
+    raise ValueError(kind)

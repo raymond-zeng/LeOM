@@ -1,0 +1,25 @@
+[project]
+name = "leom"
+version = "0.1.0"
+description = "Hierarchical JEPA world model: an option model of the agent's own controller"
+requires-python = ">=3.12"
+dependencies = [
+    "imageio>=2.38.1",
+    "numpy>=2.5.4",
+    "opencv-python-headless>=5.0.0.93",
+    "pygame>=2.6.1",
+    "pymunk>=7.3.1",
+    "scipy>=1.18.1",
+    "shapely>=2.2.0",
+    "stable-worldmodel>=0.1.1",
+    "torch>=2.14.1",
+    "transformers>=4.50,<5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

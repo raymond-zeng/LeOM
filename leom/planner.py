@@ -1,0 +1,358 @@
+"""Phase 3: planning over commands with the option model alone.
+
+`CommandPlanner` runs CEM over short sequences of commands. Each sequence is
+scored on predicted outcomes: summed durations, -log predicted success, and
+the ladder cost from the last predicted landing to the goal (best prefix, so
+shorter plans can win). A command pi cannot fulfil is scored where it would
+actually land. `score='commanded'` is the ablation that scores a command as
+if it were reached (the unconstrained-search failure).
+
+Agents share one interface, `reset(B)` then `act(window, goal) -> block`
+once per action block, so `evaluate.py` and the toy run them identically:
+  HierAgent    ours: certify, execute with pi, monitor, revise, log real hops
+  FlatAgent    pi (or any controller) aimed straight at the goal
+  OracleAgent  Phase 0 ceiling: true future latents as subgoals every k blocks
+"""
+
+from dataclasses import dataclass
+
+import torch
+
+from leom.hops import Hops, imagine
+
+
+@dataclass
+class PlannerConfig:
+    n_hops: int = 3
+    samples: int = 256
+    elites: int = 32
+    iters: int = 3
+    support: int = 256  # bank latents kept per query as the proposal
+    bank_sample: int = 4096  # bank latents scored per query to pick them
+    noise: float = 0.25  # refinement std, in units of the latent std
+    w_tau: float = 1.0
+    w_dist: float = 1.0
+    w_fail: float = 5.0
+    score: str = 'landing'  # 'landing' | 'commanded'
+    search: str = 'unconstrained'  # | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
+    # certification and monitoring
+    p_hi: float = 0.8
+    p_lo: float = 0.4
+    margin: int = 2
+    T_max: int = 10
+    eps: float = 1.0
+    surprise: float = 2.0  # landing error that counts as a surprise
+    u_max: float = float('inf')  # mid-hop uncertainty that triggers a replan
+
+
+class CommandPlanner:
+    def __init__(self, option_model, cost, bank: torch.Tensor, cfg: PlannerConfig,
+                 extra_proposals=None, support_cost=None, buffer=None):
+        self.om = option_model
+        self.cost = cost
+        # cost used only to preselect bank latents; NGC is too slow for B x 4096 goals
+        self.support_cost = support_cost or cost
+        self.bank = bank
+        self.buffer = buffer  # LatentBuffer, needed by search='restricted'
+        self.cfg = cfg
+        self.std = bank.std(0)
+        self.extra = extra_proposals  # (z, g) -> (B, K, D), e.g. H-JEPA predictions
+        self.calls = 0
+        self.om_rows = 0
+
+    def _support(self, z, g):
+        c = self.cfg
+        B = z.size(0)
+        j = torch.randint(len(self.bank), (c.bank_sample,), device=z.device)
+        cand = self.bank[j]  # (M, D)
+        M = len(cand)
+        zz = z.repeat_interleave(M, 0)
+        gg = g.repeat_interleave(M, 0)
+        cc = cand.repeat(B, 1)
+        score = (self.support_cost(zz, cc) + self.support_cost(cc, gg)).view(B, M)
+        top = score.topk(min(c.support, M), largest=False).indices
+        sup = cand[top]  # (B, m, D)
+        parts = [sup, g[:, None]]
+        if self.extra is not None:
+            parts.append(self.extra(z, g))
+        return torch.cat(parts, 1)
+
+    def evaluate(self, z, g, cmds):
+        """cmds (B, S, K, D) -> total cost (B, S) and per-hop predictions."""
+        c = self.cfg
+        B, S, K, D = cmds.shape
+        zk = z.repeat_interleave(S, 0)
+        gg = g.repeat_interleave(S, 0)
+        run = torch.zeros(B * S, device=z.device)
+        best = torch.full((B * S,), float('inf'), device=z.device)
+        taus, ps, lands = [], [], []
+        for k in range(K):
+            ck = cmds[:, :, k].reshape(B * S, D)
+            out = self.om(zk, ck)
+            self.om_rows += B * S
+            p = torch.sigmoid(out['p_logit'])
+            run = run + c.w_tau * out['tau']
+            if c.score == 'landing':
+                run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
+                zk = out['landing']
+            else:
+                zk = ck
+            best = torch.minimum(best, run + c.w_dist * self.cost(zk, gg))
+            taus.append(out['tau'])
+            ps.append(p)
+            lands.append(out['landing'])
+        pred = {
+            'tau': torch.stack(taus, 1).view(B, S, K),
+            'p': torch.stack(ps, 1).view(B, S, K),
+            'landing': torch.stack(lands, 1).view(B, S, K, D),
+        }
+        return best.view(B, S), pred
+
+    @torch.no_grad()
+    def plan_restricted(self, z, g):
+        """Commands restricted to transitions seen in training: each hop
+        commands a latent 1..T_max blocks after the dataset frame nearest the
+        current (predicted) state, the command-space analogue of Mind the
+        Gap's search over training macro-actions. Random shooting, scored by
+        the same option-model objective."""
+        c, buf = self.cfg, self.buffer
+        B, D, S, K = z.size(0), z.size(1), c.samples * c.iters, c.n_hops
+        rows = torch.randint(len(buf), (c.bank_sample,), device=z.device)
+        nodes = buf.z[rows]
+        zk, cmds = z.repeat_interleave(S, 0), []
+        for _ in range(K):
+            near = rows[torch.cdist(zk, nodes).argmin(-1)]
+            off = torch.randint(1, c.T_max + 1, (len(zk),), device=z.device)
+            ck = buf.z[buf.future(near, off)]
+            cmds.append(ck)
+            zk = self.om(zk, ck)['landing']
+            self.om_rows += len(zk)
+        cmds = torch.stack(cmds, 1).view(B, S, K, D)
+        cost, pred = self.evaluate(z, g, cmds)
+        b = cost.argmin(1)
+        ar = torch.arange(B, device=z.device)
+        return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
+
+    @torch.no_grad()
+    def plan(self, z, g):
+        c = self.cfg
+        self.calls += 1
+        if c.search == 'restricted':
+            return self.plan_restricted(z, g)
+        B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops
+        sup = self._support(z, g)  # (B, m, D)
+        m = sup.size(1)
+        pick = torch.randint(m, (B, S, K), device=z.device)
+        cmds = sup.gather(1, pick.view(B, S * K, 1).expand(-1, -1, D)).view(B, S, K, D)
+        for it in range(c.iters):
+            cost, pred = self.evaluate(z, g, cmds)
+            top = cost.topk(c.elites, dim=1, largest=False).indices
+            el = cmds.gather(1, top[..., None, None].expand(-1, -1, K, D))
+            if it == c.iters - 1:
+                break
+            # refine around elites, keep some fresh support draws
+            n_ref = S - c.elites
+            src = el[:, torch.randint(c.elites, (n_ref,), device=z.device)]
+            src = src + c.noise * self.std * torch.randn_like(src)
+            n_fresh = n_ref // 4
+            pick = torch.randint(m, (B, n_fresh, K), device=z.device)
+            src[:, :n_fresh] = sup.gather(1, pick.view(B, -1, 1).expand(-1, -1, D)).view(B, n_fresh, K, D)
+            cmds = torch.cat([el, src], 1)
+        b = top[:, 0]
+        ar = torch.arange(B, device=z.device)
+        best_pred = {k: v[ar, b] for k, v in pred.items()}
+        return cmds[ar, b], best_pred
+
+
+class HierAgent:
+    """Search over commands, certify the first one, execute it with pi,
+    monitor, revise, and log every real hop."""
+
+    def __init__(self, lowlevel, controller, option_model, planner: CommandPlanner,
+                 fallback=None, uncertainty=None, proposal=None, pairs=None):
+        self.ll = lowlevel
+        self.pi = controller
+        self.om = option_model
+        self.planner = planner
+        self.cfg = planner.cfg
+        self.fallback = fallback  # ModelCEMController seeded by pi, for tier 3
+        self.uncertainty = uncertainty
+        self.proposal = proposal  # CommandProposal to feed planner commands back
+        self.pairs = pairs  # PairPool: (state, command) where the search went
+
+    def reset(self, B, device):
+        self.B, self.dev = B, device
+        f = lambda *s, **k: torch.zeros(*s, device=device, **k)
+        self.active = f(B, dtype=torch.bool)
+        self.cmd = self.pred_land = self.z_start = None
+        self.pred_tau = f(B)
+        self.pred_p = f(B)
+        self.steps = f(B, dtype=torch.long)
+        self.mode = f(B, dtype=torch.long)  # 0 pi, 1 fallback search
+        self.hops = []
+        self.hop_preds = []  # (pred_p, pred_tau) per closed hop, for real calibration
+        self.counts = {k: 0 for k in (
+            'plans', 'hops', 'tier_certified', 'tier_imagined', 'tier_search',
+            'arrived', 'timeout', 'surprise', 'uncertain')}
+
+    def _alloc(self, z):
+        if self.cmd is None:
+            self.cmd = torch.zeros_like(z)
+            self.pred_land = torch.zeros_like(z)
+            self.z_start = torch.zeros_like(z)
+
+    def _close(self, rows, z, arrived):
+        c = self.cfg
+        if not rows.any():
+            return
+        self.counts['arrived'] += int((rows & arrived).sum())
+        self.counts['timeout'] += int((rows & ~arrived).sum())
+        err = (z - self.pred_land).norm(dim=-1)
+        self.counts['surprise'] += int((rows & (err > c.surprise)).sum())
+        self.hops.append(Hops(
+            self.z_start[rows].clone(), self.cmd[rows].clone(), z[rows].clone(),
+            self.steps[rows].float(), arrived[rows].clone(),
+            torch.zeros(int(rows.sum()), device=z.device),
+        ))
+        self.hop_preds.append(torch.stack([self.pred_p[rows], self.pred_tau[rows]], 1))
+        self.active &= ~rows
+
+    @torch.no_grad()
+    def act(self, window, goal):
+        c = self.cfg
+        z = window.last
+        self._alloc(z)
+        arrived = (z - self.cmd).norm(dim=-1) < c.eps
+        limit = torch.ceil(self.pred_tau).long() + c.margin
+        self._close(self.active & (arrived | (self.steps >= limit)), z, arrived)
+
+        need = ~self.active
+        if need.any():
+            idx = torch.nonzero(need).squeeze(-1)
+            cmds, pred = self.planner.plan(z[idx], goal[idx])
+            self.counts['plans'] += 1
+            self.counts['hops'] += len(idx)
+            if self.proposal is not None:
+                self.proposal.add_planner_commands(cmds.flatten(0, 1))
+            if self.pairs is not None:
+                self.pairs.add(window.select(idx), cmds)
+            cmd, p = cmds[:, 0], pred['p'][:, 0]
+            mode = torch.zeros(len(idx), dtype=torch.long, device=z.device)
+            cert = p >= c.p_hi
+            mid = (p >= c.p_lo) & ~cert
+            self.counts['tier_certified'] += int(cert.sum())
+            if mid.any():
+                w = window.select(idx[mid])
+                _, _, ok, _ = imagine(self.ll, self.pi, w, cmd[mid], c.T_max, c.eps)
+                self.counts['tier_imagined'] += int(ok.sum())
+                mode[torch.nonzero(mid).squeeze(-1)[~ok]] = 1
+            low = ~cert & ~mid
+            mode[low] = 1
+            if self.fallback is None:
+                mode[:] = 0
+            self.counts['tier_search'] += int((mode == 1).sum())
+            self.cmd[idx] = cmd
+            self.pred_land[idx] = pred['landing'][:, 0]
+            self.pred_tau[idx] = pred['tau'][:, 0]
+            self.pred_p[idx] = p
+            self.z_start[idx] = z[idx]
+            self.steps[idx] = 0
+            self.mode[idx] = mode
+            self.active[idx] = True
+
+        a = torch.zeros(self.B, self.ll.action_dim, device=z.device)
+        for m, ctrl in ((0, self.pi), (1, self.fallback)):
+            rows = self.active & (self.mode == m)
+            if rows.any():
+                a[rows] = ctrl(window.select(rows), self.cmd[rows])
+        if self.uncertainty is not None and c.u_max < float('inf'):
+            u = self.uncertainty(z, a)
+            spike = self.active & (u > c.u_max)
+            self.counts['uncertain'] += int(spike.sum())
+            self.active &= ~spike  # replan next block
+        self.steps[self.active] += 1
+        return a
+
+    def real_hops(self) -> Hops | None:
+        if not self.hops:
+            return None
+        out = self.hops[0]
+        for h in self.hops[1:]:
+            out = out.cat(h)
+        return out
+
+    def real_calibration(self) -> dict:
+        """Predicted vs real success and duration of executed hops."""
+        from leom.metrics import reliability
+
+        h = self.real_hops()
+        if h is None:
+            return {}
+        pred = torch.cat(self.hop_preds)
+        ok = h.success.bool()
+        return {
+            'real_hops': len(h),
+            'real_hop_success': ok.float().mean().item(),
+            'real_ece': reliability(pred[:, 0], ok)[0],
+            'real_tau_mae': (pred[ok, 1] - h.tau[ok]).abs().mean().item() if ok.any() else float('nan'),
+            'steps_per_hop': h.tau.mean().item(),
+        }
+
+
+class FlatAgent:
+    """A controller aimed straight at the goal: the amortized flat arm (pi)
+    or flat search (ModelCEMController with a ladder cost)."""
+
+    def __init__(self, controller):
+        self.ctrl = controller
+
+    def reset(self, B, device):
+        self.counts = {}
+
+    def act(self, window, goal):
+        return self.ctrl(window, goal)
+
+
+class OracleAgent:
+    """Phase 0 ceiling: subgoals are the encoded true future frames of the
+    demonstration, every `spacing` blocks, tracked by `controller`."""
+
+    def __init__(self, controller, spacing: int, eps: float, margin: int = 2):
+        self.ctrl, self.spacing, self.eps, self.margin = controller, spacing, eps, margin
+
+    def reset(self, B, device, oracle: torch.Tensor = None):
+        self.oracle = oracle  # (B, L, D) demo latents at block stride, goal last
+        self.j = torch.full((B,), min(self.spacing, oracle.size(1) - 1), device=device)
+        self.t = torch.zeros(B, dtype=torch.long, device=device)
+        self.counts = {}
+
+    def act(self, window, goal):
+        z = window.last
+        ar = torch.arange(len(z), device=z.device)
+        sub = self.oracle[ar, self.j]
+        adv = ((z - sub).norm(dim=-1) < self.eps) | (self.t >= self.spacing + self.margin)
+        last = self.oracle.size(1) - 1
+        self.j = torch.where(adv, (self.j + self.spacing).clamp(max=last), self.j)
+        self.t = torch.where(adv, torch.zeros_like(self.t), self.t + 1)
+        return self.ctrl(window, self.oracle[ar, self.j])
+
+
+@torch.no_grad()
+def imagined_episodes(lowlevel, agent, buffer, n, steps, gen=None, goal_k=(10, 40)):
+    """Run `agent` inside the frozen model from dataset windows toward
+    dataset goals (a later frame of the same episode or a random frame), with
+    no environment. The agent's PairPool / CommandProposal hooks record where
+    its search went; returns the fraction that got within eps of the goal."""
+    rows = buffer.sample_rows(n, buffer.history, buffer.history - 1, gen)
+    window, start = buffer.window(rows)
+    k = torch.randint(goal_k[0], goal_k[1] + 1, (n,), generator=gen).to(rows.device)
+    g_rows = buffer.future(start, k)
+    rnd = torch.rand(n, generator=gen).to(rows.device) < 0.5
+    g_rows = torch.where(rnd, buffer.random_rows(n, gen), g_rows)
+    goal = buffer.z[g_rows]
+    agent.reset(n, rows.device)
+    done = torch.zeros(n, dtype=torch.bool, device=rows.device)
+    for _ in range(steps):
+        window = lowlevel.step(window, agent.act(window, goal))
+        done |= (window.last - goal).norm(dim=-1) < agent.cfg.eps
+    return done.float().mean().item()

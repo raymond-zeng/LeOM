@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# leom: datasets, checkpoints and latent caches (large); results/*.csv stay tracked
+data/
+runs/
+latents/

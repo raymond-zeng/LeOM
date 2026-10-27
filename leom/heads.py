@@ -1,0 +1,209 @@
+"""Heads on the frozen latent (Phase 1, 1b) and the option model (Phase 2).
+
+Everything here reads latents z (B, D) and action blocks a (B, A) produced by
+`lowlevel.py`; none of it reaches the encoder unless `train_lowlevel.py`
+explicitly routes a loss there (see `losses.LossRegistry`).
+"""
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+
+def mlp(din: int, hidden: int, dout: int, depth: int = 2, norm: bool = True):
+    layers, d = [], din
+    for _ in range(depth):
+        layers += [nn.Linear(d, hidden)]
+        if norm:
+            layers += [nn.LayerNorm(hidden)]
+        layers += [nn.GELU()]
+        d = hidden
+    layers += [nn.Linear(d, dout)]
+    return nn.Sequential(*layers)
+
+
+# ---------------------------------------------------------------------------
+# quasimetrics: directed, d(x, x) = 0, triangle inequality by construction
+# ---------------------------------------------------------------------------
+
+
+def iqe_components(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Interval Quasimetric Embedding (Wang & Isola, 2022).
+
+    x, y: (..., k, c). For each of the k components, the length of the union
+    of the intervals [x_i, max(x_i, y_i)] over its c coordinates -> (..., k).
+    """
+    c = x.shape[-1]
+    valid = x < y
+    xy = torch.cat(torch.broadcast_tensors(x, y), dim=-1)
+    sxy, ixy = xy.sort(dim=-1)
+    # +1 when an interval opens (an x end), -1 when it closes (a y end)
+    neg_inc = torch.gather(valid, -1, ixy % c) * torch.where(ixy < c, -1, 1)
+    neg_f = (torch.cumsum(neg_inc, -1) < 0).to(sxy.dtype) * -1.0
+    neg_incf = torch.cat([neg_f[..., :1], torch.diff(neg_f, dim=-1)], -1)
+    return (sxy * neg_incf).sum(-1)
+
+
+class QuasimetricHead(nn.Module):
+    """d(z, g) >= 0, directed. `kind='iqe'` (max-mean reduced IQE) or 'mrn'
+    (asymmetric max-ReLU part + symmetric Euclidean part). Units are those of
+    the costs it is trained against (predictor steps)."""
+
+    def __init__(self, latent_dim: int, hidden: int = 512, emb: int = 256,
+                 kind: str = 'iqe', components: int = 16, depth: int = 2):
+        super().__init__()
+        self.kind = kind
+        self.components = components
+        self.phi = mlp(latent_dim, hidden, emb, depth)
+        self.raw_alpha = nn.Parameter(torch.zeros(()))  # iqe max/mean mix
+        self.scale = nn.Parameter(torch.zeros(()))
+
+    def embed(self, z):
+        return self.phi(z)
+
+    def dist_emb(self, ex, ey):
+        if self.kind == 'iqe':
+            k = self.components
+            comp = iqe_components(ex.unflatten(-1, (k, -1)), ey.unflatten(-1, (k, -1)))
+            a = torch.sigmoid(self.raw_alpha)
+            d = a * comp.amax(-1) + (1 - a) * comp.mean(-1)
+        elif self.kind == 'mrn':
+            h = ex.size(-1) // 2
+            asym = F.relu(ex[..., :h] - ey[..., :h]).amax(-1)
+            sym = (ex[..., h:] - ey[..., h:]).norm(dim=-1)
+            d = asym + sym
+        else:
+            raise ValueError(self.kind)
+        return d * self.scale.exp()
+
+    def forward(self, z, g):
+        return self.dist_emb(self.embed(z), self.embed(g))
+
+
+class HilbertHead(nn.Module):
+    """Hilbert representation phi (Park et al., 2024): ||phi(s) - phi(g)||
+    approximates the optimal temporal distance, trained action-free by
+    expectile TD (`losses.hilbert_loss`). Symmetric: rung 3 of the ladder."""
+
+    def __init__(self, latent_dim: int, hidden: int = 512, emb: int = 32, depth: int = 2):
+        super().__init__()
+        self.phi = mlp(latent_dim, hidden, emb, depth)
+
+    def forward(self, z, g):
+        return (self.phi(z) - self.phi(g)).norm(dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# grounding heads
+# ---------------------------------------------------------------------------
+
+
+class InverseDynamicsHead(nn.Module):
+    """Contrastive inverse dynamics: score(z_t, z_t+1, a_t) against in-batch
+    actions. AC-MTM found plain regression collapsed on 2 of 3 Reacher seeds
+    once SIGReg was dropped, hence InfoNCE. SMWM's caveat: it can
+    under-encode what the agent does not control (a goal marker)."""
+
+    def __init__(self, latent_dim: int, action_dim: int, hidden: int = 512,
+                 emb: int = 128, temperature: float = 0.1):
+        super().__init__()
+        self.f = mlp(2 * latent_dim, hidden, emb)
+        self.g = mlp(action_dim, hidden, emb)
+        self.temperature = temperature
+
+    def logits(self, z, z_next, a):
+        u = F.normalize(self.f(torch.cat([z, z_next], -1)), dim=-1)
+        v = F.normalize(self.g(a), dim=-1)
+        return u @ v.T / self.temperature
+
+    def loss(self, z, z_next, a):
+        lg = self.logits(z, z_next, a)
+        return F.cross_entropy(lg, torch.arange(len(lg), device=lg.device))
+
+
+class GoalActionHead(nn.Module):
+    """p(a | z, z_g), INTACT/DA-LeWM style, trained on hindsight goals from
+    the same trajectory. Used as the controller pi: it maps a command latent
+    to the next normalised action block."""
+
+    def __init__(self, latent_dim: int, action_dim: int, hidden: int = 1024,
+                 depth: int = 3, a_max: float = 3.0):
+        super().__init__()
+        self.net = mlp(3 * latent_dim, hidden, action_dim, depth)
+        self.a_max = a_max
+
+    def forward(self, z, g):
+        a = self.net(torch.cat([z, g, g - z], -1))
+        return self.a_max * torch.tanh(a / self.a_max)
+
+
+class DynamicsEnsemble(nn.Module):
+    """Shared-trunk heads predicting the next latent from (z, a): the Phase 1b
+    disagreement signal. Biased Dreams reports disagreement stops tracking
+    accumulated error in long rollouts, so it masks labels; it is not the
+    only surprise signal."""
+
+    def __init__(self, latent_dim: int, action_dim: int, n: int = 5,
+                 hidden: int = 1024):
+        super().__init__()
+        self.trunk = mlp(latent_dim + action_dim, hidden, hidden, depth=2)
+        self.heads = nn.ModuleList(nn.Linear(hidden, latent_dim) for _ in range(n))
+
+    def forward(self, z, a):
+        h = F.gelu(self.trunk(torch.cat([z, a], -1)))
+        return torch.stack([z + hd(h) for hd in self.heads], 0)  # (n, B, D)
+
+    def loss(self, z, a, z_next):
+        # each head sees its own bootstrap mask so the heads disagree off-data
+        pred = self(z, a)
+        mask = torch.rand(pred.shape[:2], device=z.device) < 0.8
+        err = (pred - z_next[None]).pow(2).mean(-1)
+        return (err * mask).sum() / mask.sum().clamp(min=1)
+
+    @torch.no_grad()
+    def disagreement(self, z, a):
+        return self(z, a).var(0).mean(-1)
+
+
+# ---------------------------------------------------------------------------
+# the option model O(z, c) -> landing, duration, success
+# ---------------------------------------------------------------------------
+
+
+class OptionModel(nn.Module):
+    """What pi does with command c from state z: where it lands, after how
+    many predictor steps, and whether it gets within eps of c.
+
+    `n_modes > 1` predicts a mixture of landings (the teleport mazes need a
+    distribution; the plan leaves single vs mixture open). Landings are
+    residuals on z.
+    """
+
+    def __init__(self, latent_dim: int, hidden: int = 1024, depth: int = 3,
+                 n_modes: int = 1):
+        super().__init__()
+        self.n_modes = n_modes
+        self.latent_dim = latent_dim
+        self.trunk = mlp(3 * latent_dim, hidden, hidden, depth)
+        self.land = nn.Linear(hidden, n_modes * latent_dim)
+        self.out = nn.Linear(hidden, 2 + n_modes)  # log tau, p logit, mode logits
+
+    def forward(self, z, c):
+        h = F.gelu(self.trunk(torch.cat([z, c, c - z], -1)))
+        land = z[:, None] + self.land(h).view(-1, self.n_modes, self.latent_dim)
+        o = self.out(h)
+        tau = 1.0 + F.softplus(o[:, 0])
+        return {
+            'landings': land,  # (B, K, D)
+            'mode_logits': o[:, 2:],  # (B, K)
+            'landing': self.mean_landing(land, o[:, 2:]),
+            'tau': tau,
+            'p_logit': o[:, 1],
+        }
+
+    @staticmethod
+    def mean_landing(land, mode_logits):
+        if land.size(1) == 1:
+            return land[:, 0]
+        w = mode_logits.softmax(-1)
+        return (w[..., None] * land).sum(1)
