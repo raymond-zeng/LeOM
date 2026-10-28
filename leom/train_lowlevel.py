@@ -22,8 +22,9 @@ Writes <out>/config.json + weights.pt (loadable by `--lewm <out>` everywhere)
 and <out>/heads.pt after every epoch, a kept copy weights_epNNN.pt every
 --keep-every epochs, and train_state.pt (latest optimizer, schedule and step):
 rerunning the same command resumes from it, or exits if training finished.
-Defaults follow LeWM's own recipe (le-wm config/train/lewm.yaml): 100 epochs,
-batch 128, AdamW lr 5e-5, weight decay 1e-3, SIGReg 0.09, bf16, clip 1.0.
+Defaults follow LeWM's recipe: 10 epochs (the paper's setting on every task,
+"sufficient to reach the best performance"; le-wm's config/train/lewm.yaml says
+100), batch 128, AdamW lr 5e-5, weight decay 1e-3, SIGReg 0.09, bf16, clip 1.0.
 """
 
 import argparse
@@ -116,8 +117,8 @@ def main():
     ap.add_argument('--w-idm', type=float, default=0.1)
     ap.add_argument('--w-dist', type=float, default=0.01)
     ap.add_argument('--w-rollout', type=float, default=1.0)
-    ap.add_argument('--epochs', type=int, default=100)
-    ap.add_argument('--keep-every', type=int, default=10, help='also keep weights_epNNN.pt every N epochs (0: never)')
+    ap.add_argument('--epochs', type=int, default=10)
+    ap.add_argument('--keep-every', type=int, default=1, help='also keep weights_epNNN.pt every N epochs (0: never)')
     ap.add_argument('--batch', type=int, default=128)
     ap.add_argument('--lr', type=float, default=5e-5)
     ap.add_argument('--head-lr', type=float, default=3e-4)

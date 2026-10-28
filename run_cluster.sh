@@ -4,7 +4,7 @@
 #   stages: lewm encode heads option eval ablate swap lowlevel   (default: encode heads option eval)
 # Low level (LEWM):
 #   released   the published checkpoint (default)
-#   scratch    train one from random init first (stage lewm: LeWM's recipe, EPOCHS=100), e.g.
+#   scratch    train one from random init first (stage lewm: LeWM's recipe, EPOCHS=10 as in its paper), e.g.
 #              LEWM=scratch ./run_cluster.sh lewm encode heads option eval
 #   <run dir>  any trained LeWM, e.g. LEWM=runs/pusht/lowlevel_idm
 # Once trained the low level is frozen: the option model describes pi inside a fixed model.
@@ -17,7 +17,7 @@ cd "$(dirname "$0")"
 TASK=${TASK:-pusht}
 SEED=${SEED:-0}
 LEWM=${LEWM:-released}
-EPOCHS=${EPOCHS:-100}
+EPOCHS=${EPOCHS:-10}
 # uv if present, else whatever python is active (pip install -r requirements.txt)
 PY=${PY:-$(command -v uv >/dev/null && echo "uv run python" || echo python)}
 RUN="$PY -m"

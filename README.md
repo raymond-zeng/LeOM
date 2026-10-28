@@ -49,13 +49,14 @@ runs the tests. Run it where there is internet; downloads resume if interrupted.
 
 `run_cluster.sh` runs these in order (`TASK=pusht ./run_cluster.sh encode heads option eval`).
 `LEWM=scratch ./run_cluster.sh lewm encode heads option eval` first trains a LeWM from
-random init with LeWM's own recipe (100 epochs, `EPOCHS` overrides) and runs everything
+random init with LeWM's own recipe (10 epochs as in the LeWM paper, about 5 h on PushT;
+`EPOCHS` overrides) and runs everything
 on it, with its own `latents/`, `runs/` and `results/scratch/`. `LEWM=<run dir>` does the same for
 any trained low level (e.g. a grounding arm). The low level is frozen once trained in every
 case.
 
 Checkpoints: every training stage overwrites its latest checkpoint (what later stages
-read), keeps snapshots (`weights_epNNN.pt` every 10 epochs, `heads*.stepN.pt` every
+read), keeps snapshots (`weights_epNNN.pt` every epoch, `heads*.stepN.pt` every
 5k steps, `option*.roundN.pt` every round), and saves its latest optimizer state
 (`train_state.pt`, `*.state.pt`). Rerunning a command resumes from that state, or skips
 if training finished, so a job that hits its time limit can simply be resubmitted.
