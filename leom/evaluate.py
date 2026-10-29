@@ -165,6 +165,10 @@ def main():
     ap.add_argument('--commit', action='store_true',
                     help="execute the plan's hops in order; replan only on timeout, uncertainty or the plan's end")
     ap.add_argument('--samples', type=int, default=256)
+    # unconstrained candidate pool: bank latents scored per query, and the refinement noise
+    # around elites (latent-std units; 0 keeps every command a dataset latent)
+    ap.add_argument('--bank-sample', type=int, default=PlannerConfig.bank_sample)
+    ap.add_argument('--noise', type=float, default=PlannerConfig.noise)
     ap.add_argument('--p-hi', type=float, default=0.8)
     ap.add_argument('--p-lo', type=float, default=0.4)
     ap.add_argument('--no-fallback', action='store_true', help='pi only, no tier-3 search')
@@ -219,6 +223,7 @@ def main():
     if args.method == 'hier':
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
+                            bank_sample=args.bank_sample, noise=args.noise,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             u_max=ocfg.get('u_max', float('inf')))
@@ -278,7 +283,8 @@ def main():
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
-            'commit': int(args.commit)} if args.method == 'hier' else {}),
+            'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise}
+           if args.method == 'hier' else {}),
         'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,
         # test-time memory: dataset latents the planner keeps (command bank), NGC graph nodes
