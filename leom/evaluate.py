@@ -168,7 +168,7 @@ def main():
     ap.add_argument('--spacing', type=int, default=2, help='oracle subgoal spacing, blocks')
     ap.add_argument('--margin', type=int, default=2)
     ap.add_argument('--eps', type=float,
-                    help="arrival radius in latent units (default: the option checkpoint's, else 0.5 x median block gap)")
+                    help="arrival radius in latent units (default: the option checkpoint's, else data.EPS_SCALE x median block gap)")
     # perturbations, fine-tuning, outputs
     ap.add_argument('--action-noise', type=float, default=0.0)
     ap.add_argument('--displace', help='T:M, PushT only')
@@ -197,7 +197,7 @@ def main():
         heads['dH'] = dH
     if args.method in ('hier', 'cem') and args.cost in ('qrl', 'hilbert', 'dH') and args.cost not in heads:
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
-    eps = args.eps or (ocfg['eps'] if ocfg else buf.consecutive_gap(0.5) * 0.5)
+    eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
     pi = HeadController(heads['controller']) if 'controller' in heads else None
     if pi is not None and (args.weak_cap is not None or args.weak_disable):
         dims = [int(d) for d in args.weak_disable.split(',') if d]

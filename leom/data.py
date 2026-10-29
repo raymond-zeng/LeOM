@@ -16,6 +16,11 @@ import torch
 
 from leom.lowlevel import Window
 
+# Arrival radius eps = EPS_SCALE x the median latent move per block. On PushT
+# oracle subgoals every 1-2 blocks (offset 50) reached 45/62% at 0.5x, 77/79%
+# at 2x (pi alone 76%); at 0.5x a third of them were only left on timeout.
+EPS_SCALE = 2.0
+
 
 def encode_dataset(lowlevel, dataset, out_path, extra_keys=('state', 'proprio'),
                    max_episodes=None, chunk=256, log_every=100):
@@ -189,3 +194,6 @@ class LatentBuffer:
         rows = self.sample_rows(n, 2, 0)
         gap = (self.z[rows + self.frameskip] - self.z[rows]).norm(dim=-1)
         return float(gap.quantile(q))
+
+    def default_eps(self) -> float:
+        return EPS_SCALE * self.consecutive_gap(0.5)

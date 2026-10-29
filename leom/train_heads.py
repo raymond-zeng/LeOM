@@ -27,7 +27,7 @@ import torch
 
 from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_atomic, seed_all
 from leom.controller import HeadController
-from leom.data import LatentBuffer
+from leom.data import EPS_SCALE, LatentBuffer
 from leom.distance import HilbertTrainer, data_qrl_step
 from leom.heads import (DynamicsEnsemble, GoalActionHead, HilbertHead,
                         InverseDynamicsHead, QuasimetricHead)
@@ -121,7 +121,7 @@ def main():
     ap.add_argument('--qmet', default='iqe', choices=('iqe', 'mrn'))
     ap.add_argument('--ctrl-hidden', type=int, default=1024)
     ap.add_argument('--qrl-margin', type=float, default=200.0)
-    ap.add_argument('--eps-q', type=float, default=0.5,
+    ap.add_argument('--eps-q', type=float, default=EPS_SCALE,
                     help='eps = this x median consecutive-block latent gap')
     ap.add_argument('--eval-every', type=int, default=5000)
     ap.add_argument('--seed', type=int, default=0)

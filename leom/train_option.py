@@ -92,7 +92,7 @@ def main():
     ap.add_argument('--cem-horizon', type=int, default=3)
     # hops
     ap.add_argument('--T-max', type=int, default=8, help='predictor steps; keep within accurate rollouts')
-    ap.add_argument('--eps', type=float, default=None, help='default: from the heads checkpoint')
+    ap.add_argument('--eps', type=float, default=None, help='arrival radius; default: data.EPS_SCALE x median block gap')
     ap.add_argument('--pool', type=int, default=100_000, help='hops per round')
     ap.add_argument('--rounds', type=int, default=10)
     ap.add_argument('--steps-per-round', type=int, default=4000)
@@ -109,7 +109,9 @@ def main():
     ap.add_argument('--lr', type=float, default=3e-4)
     ap.add_argument('--w-tau', type=float, default=0.1)
     ap.add_argument('--fail-penalty', type=float, default=5.0)
-    ap.add_argument('--qrl-margin', type=float, default=None, help='default 4 x T_max')
+    # push-up saturation in blocks, as d_psi's in train_heads: at 4 x T_max (32) the
+    # push stopped before goals 20-30 blocks away were ordered (Spearman fell to 0.31)
+    ap.add_argument('--qrl-margin', type=float, default=200.0)
     ap.add_argument('--ngc', action='store_true', help='include NGC in the ladder eval')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
@@ -121,8 +123,8 @@ def main():
     buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
     val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
     ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
-    heads, hck = load_heads(args.heads, dev)
-    eps = args.eps or hck['eps']
+    heads, _ = load_heads(args.heads, dev)
+    eps = args.eps or buf.default_eps()
     T = args.T_max
     pi = build_controller(args, ll, heads, buf)
     ens = heads.get('ensemble')
@@ -139,7 +141,7 @@ def main():
     opt = torch.optim.AdamW(list(om.parameters()) + list(dH.parameters()), lr=args.lr, weight_decay=1e-4)
     dual = QRLDual().to(dev)
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
-    margin = args.qrl_margin or 4.0 * T
+    margin = args.qrl_margin
 
     proposal = CommandProposal(buf, T)
     pairs = PairPool()

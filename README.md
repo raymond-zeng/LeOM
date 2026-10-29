@@ -90,8 +90,10 @@ certification tiers, revisions by trigger, and real-hop calibration.
   of them; `lowlevel.Window` carries that history through every imagined rollout.
 * **Actions.** z-scored per env-action dim with dataset statistics, as LeWM was
   trained. Only `evaluate.LatentPolicy` converts back to raw actions.
-* **ε** (arrival radius) defaults to 0.5 × the median latent gap between
-  consecutive blocks, and is stored in the checkpoints.
+* **ε** (arrival radius) defaults to 2 × the median latent gap between
+  consecutive blocks (`data.EPS_SCALE`, about 10 on PushT), and is stored in the
+  checkpoints. At 0.5 × the oracle subgoals often timed out instead of arriving and
+  lost 30 points; `evaluate --eps` overrides it.
 * **Loss-weight cap.** At most four tunable weights reach the encoder.
   `losses.LossRegistry.check_cap()` enforces it in every entry point; stage-2
   losses are registered as not reaching it.
