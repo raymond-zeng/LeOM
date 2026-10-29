@@ -137,6 +137,31 @@ class GoalActionHead(nn.Module):
         return self.a_max * torch.tanh(a / self.a_max)
 
 
+class SubgoalHead(nn.Module):
+    """Learned subgoal proposer: the latent k blocks ahead on the way from z to
+    goal g, trained like pi on hindsight goals from the same trajectory. It
+    stands in for the demonstration frames of search='demo' (which the planner
+    scores to near the oracle). Predictions are a learned correction to a
+    straight step toward g at the typical latent move per block (`gap`), and
+    start out equal to it."""
+
+    def __init__(self, latent_dim: int, k_max: int = 8, hidden: int = 1024, depth: int = 3,
+                 gap: float = 1.0):
+        super().__init__()
+        self.k_max = k_max
+        self.register_buffer('gap', torch.tensor(float(gap)))
+        self.net = mlp(3 * latent_dim + k_max, hidden, latent_dim, depth)
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, z, g, k):
+        """k: (B,) long in 1..k_max."""
+        gz = g - z
+        frac = (k * self.gap / gz.norm(dim=-1).clamp(min=1e-6)).clamp(max=1.0)[:, None]
+        kk = F.one_hot(k - 1, self.k_max).to(z.dtype)
+        return z + frac * gz + self.net(torch.cat([z, g, gz, kk], -1))
+
+
 class DynamicsEnsemble(nn.Module):
     """Shared-trunk heads predicting the next latent from (z, a): the Phase 1b
     disagreement signal. Biased Dreams reports disagreement stops tracking

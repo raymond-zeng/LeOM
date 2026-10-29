@@ -38,6 +38,7 @@ from leom.stage2 import finetune_on_real_hops
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
 from leom.train_option import load_option
+from leom.train_subgoal import load_subgoal
 
 
 class LatentPolicy:
@@ -154,9 +155,14 @@ def main():
     # hilbert until d_H ranks reliably (PushT offset 100: 45% with hilbert vs 4% with dH)
     ap.add_argument('--cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH', 'ngc'))
     ap.add_argument('--score', default='landing', choices=('landing', 'commanded'))
-    ap.add_argument('--search', default='unconstrained', choices=('unconstrained', 'restricted', 'demo'),
+    ap.add_argument('--search', default='unconstrained',
+                    choices=('unconstrained', 'restricted', 'demo', 'learned'),
                     help='restricted: commands from dataset continuations only (Phase 2 gate partner); '
-                         "demo: only this episode's demonstration latents (diagnostic)")
+                         "demo: only this episode's demonstration latents (diagnostic); "
+                         'learned: proposals from --subgoal')
+    ap.add_argument('--subgoal', help='train_subgoal checkpoint, for --search learned')
+    ap.add_argument('--snap', type=int, default=PlannerConfig.snap,
+                    help='learned: snap proposals to one of their n nearest bank latents (0: raw)')
     ap.add_argument('--n-hops', type=int, default=PlannerConfig.n_hops)
     # plan score: sum_k (w_tau tau_k - w_fail log p_k) + w_dist cost(landing_k, goal)
     ap.add_argument('--w-tau', type=float, default=PlannerConfig.w_tau)
@@ -223,11 +229,14 @@ def main():
     if args.method == 'hier':
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
-                            bank_sample=args.bank_sample, noise=args.noise,
+                            bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             u_max=ocfg.get('u_max', float('inf')))
-        planner = CommandPlanner(om, cost, buf.z, cfg, buffer=buf,
+        if args.search == 'learned' and not args.subgoal:
+            raise SystemExit('--search learned needs --subgoal (train it with leom.train_subgoal)')
+        proposer = load_subgoal(args.subgoal, dev) if args.subgoal else None
+        planner = CommandPlanner(om, cost, buf.z, cfg, buffer=buf, proposer=proposer,
                                  support_cost=make_cost('l2') if args.cost == 'ngc' else None)
         fallback = None if args.no_fallback else ModelCEMController(
             ll, horizon=3, samples=64, iters=3, proposal=pi)
@@ -283,7 +292,8 @@ def main():
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
-            'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise}
+            'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
+            'subgoal': args.subgoal or '', 'snap': args.snap}
            if args.method == 'hier' else {}),
         'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,

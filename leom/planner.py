@@ -39,7 +39,9 @@ class PlannerConfig:
     score: str = 'landing'  # 'landing' | 'commanded'
     # 'unconstrained' | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
     # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
+    # | 'learned' (a SubgoalHead proposes each hop, see plan_learned)
     search: str = 'unconstrained'
+    snap: int = 8  # 'learned': snap proposals to one of their n nearest bank latents (0: raw)
     # execute the plan's hops in order up to its best prefix, replanning only after a
     # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
     # the same way); otherwise replan after every hop
@@ -54,11 +56,22 @@ class PlannerConfig:
     u_max: float = float('inf')  # mid-hop uncertainty that triggers a replan
 
 
+def snap_to(x, nodes, n, chunk=8192):
+    """Each row of x replaced by one of its n nearest `nodes`, chosen uniformly."""
+    out = torch.empty_like(x)
+    for i in range(0, len(x), chunk):
+        near = torch.cdist(x[i:i + chunk], nodes).topk(n, dim=1, largest=False).indices
+        pick = torch.randint(n, (len(near), 1), device=x.device)
+        out[i:i + chunk] = nodes[near.gather(1, pick)[:, 0]]
+    return out
+
+
 class CommandPlanner:
     def __init__(self, option_model, cost, bank: torch.Tensor, cfg: PlannerConfig,
-                 extra_proposals=None, support_cost=None, buffer=None):
+                 extra_proposals=None, support_cost=None, buffer=None, proposer=None):
         self.om = option_model
         self.cost = cost
+        self.proposer = proposer  # SubgoalHead, needed by search='learned'
         # cost used only to preselect bank latents; NGC is too slow for B x 4096 goals
         self.support_cost = support_cost or cost
         self.bank = bank
@@ -170,6 +183,35 @@ class CommandPlanner:
         return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
 
     @torch.no_grad()
+    def plan_learned(self, z, g):
+        """Commands from the learned subgoal proposer: each hop proposes the latent
+        k ~ U{1..k_max} blocks toward g from the current (predicted) state, snapped
+        to one of its `snap` nearest dataset latents (in-distribution commands are
+        where the option model is calibrated). Sample 0 commands g itself at every
+        hop, so the plan can fall back to pi alone. Random shooting, scored as usual."""
+        c = self.cfg
+        B, D, S, K = z.size(0), z.size(1), c.samples * c.iters, c.n_hops
+        nodes = self.bank[torch.randint(len(self.bank), (c.bank_sample,), device=z.device)]
+        zk, gg, cmds = z.repeat_interleave(S, 0), g.repeat_interleave(S, 0), []
+        direct = torch.zeros(B, S, dtype=torch.bool, device=z.device)
+        direct[:, 0] = True
+        direct = direct.flatten()
+        for _ in range(K):
+            k = torch.randint(1, self.proposer.k_max + 1, (len(zk),), device=z.device)
+            ck = self.proposer(zk, gg, k)
+            if c.snap:
+                ck = snap_to(ck, nodes, c.snap)
+            ck = torch.where(direct[:, None], gg, ck)
+            cmds.append(ck)
+            zk = self.om(zk, ck)['landing']
+            self.om_rows += len(zk)
+        cmds = torch.stack(cmds, 1).view(B, S, K, D)
+        cost, pred = self.evaluate(z, g, cmds)
+        b = cost.argmin(1)
+        ar = torch.arange(B, device=z.device)
+        return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
+
+    @torch.no_grad()
     def plan(self, z, g, demo=None):
         c = self.cfg
         self.calls += 1
@@ -177,6 +219,8 @@ class CommandPlanner:
             return self.plan_restricted(z, g)
         if c.search == 'demo':
             return self.plan_demo(z, g, demo)
+        if c.search == 'learned':
+            return self.plan_learned(z, g)
         B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops
         sup = self._support(z, g)  # (B, m, D)
         m = sup.size(1)

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # The plan's critical path on one GPU, then the Phase 1 / Phase 3 comparisons.
 # Usage: TASK=pusht ./run_cluster.sh [stage ...]
-#   stages: lewm encode heads option eval ablate swap lowlevel
-#   default: encode heads option eval, with lewm first when LEWM=scratch
+#   stages: lewm encode heads subgoal option eval ablate swap lowlevel
+#   default: encode heads subgoal option eval, with lewm first when LEWM=scratch
 # Low level (LEWM):
 #   released   the published checkpoint (default)
 #   scratch    train one from random init first (stage lewm: LeWM's recipe, EPOCHS=10 as in its paper), e.g.
-#              LEWM=scratch ./run_cluster.sh   (= lewm encode heads option eval)
+#              LEWM=scratch ./run_cluster.sh   (= lewm encode heads subgoal option eval)
 #   <run dir>  any trained LeWM, e.g. LEWM=runs/pusht/lowlevel_idm
 # Once trained the low level is frozen: the option model describes pi inside a fixed model.
-# Training stages (lewm, heads, option, lowlevel) keep snapshots plus their latest optimizer state,
+# Training stages (lewm, heads, subgoal, option, lowlevel) keep snapshots plus their latest optimizer state,
 # resume when rerun and skip once finished, so a timed-out job can be resubmitted unchanged
 # (eval reruns in full). Delete a run's *.state.pt / train_state.pt to retrain it.
 # Everything stays in this folder: data/ (datasets, checkpoints), latents/, runs/, results/.
@@ -37,7 +37,8 @@ LAT=latents/$NAME.pt
 RUNS=runs/$NAME
 HEADS=$RUNS/heads_s$SEED.pt
 OPT=$RUNS/option_s$SEED.pt
-DEFAULT="encode heads option eval"
+SUB=$RUNS/subgoal_s$SEED.pt
+DEFAULT="encode heads subgoal option eval"
 [ "$LEWM" = scratch ] && DEFAULT="lewm $DEFAULT"  # trains it, or skips once trained
 STAGES=${*:-$DEFAULT}
 echo "[run] $TASK, LeWM $CKPT, stages: $STAGES"
@@ -60,6 +61,10 @@ heads)  # Phase 1 on the frozen low level: pi, d_psi, Hilbert, IDM, ensemble
   $RUN leom.train_heads --task $TASK $L --latents $LAT --out $HEADS --seed $SEED
   ;;
 
+subgoal)  # learned subgoal proposer for the planner (evaluate --search learned)
+  $RUN leom.train_subgoal --task $TASK --latents $LAT --out $SUB --seed $SEED
+  ;;
+
 option)  # Phase 2 critical path: option model + d_H in imagination
   $RUN leom.train_option --task $TASK $L --latents $LAT --heads $HEADS --out $OPT --seed $SEED
   ;;
@@ -73,6 +78,8 @@ eval)  # Phase 0 ceiling, Phase 1 flat arms, Phase 3 ours, at long offsets
     $RUN leom.evaluate $COMMON --method cem --cost qrl --tag off${off}_qrl
     for k in 1 2 3 5; do $RUN leom.evaluate $COMMON --method oracle --spacing $k --tag off${off}_k$k; done
     $RUN leom.evaluate $COMMON --method hier --option $OPT --tag off$off --save-hops $RUNS/hops_off${off}_s$SEED.pt
+    [ -f $SUB ] && $RUN leom.evaluate $COMMON --method hier --option $OPT --search learned --subgoal $SUB \
+      --tag off${off}_learned
   done
   # option-model calibration against simulator resets, by hop length
   for k in 1 2 4 8; do

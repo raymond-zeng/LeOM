@@ -75,6 +75,8 @@ Delete the state file to retrain from scratch.
 | Phase 2: calibration against simulator resets | `leom.evaluate --method hops --goal-offset 5k --budget 5(k+2)` | |
 | Phase 2 gate: unconstrained vs restricted command search (Hi-LeWM-style: commands = dataset continuations of the nearest frame) | `leom.evaluate --method hier --search {unconstrained,restricted}` | `planner.CommandPlanner.plan_restricted` |
 | **Phase 3**: command search, certification tiers, monitoring and revision, real-hop logging and fine-tuning | `leom.evaluate --method hier` | `planner.py` |
+| Phase 3: learned subgoal proposer (hindsight head: the latent k blocks toward the goal, snapped to dataset latents) | `leom.train_subgoal`, then `leom.evaluate --method hier --search learned --subgoal ...` | `heads.SubgoalHead`, `planner.CommandPlanner.plan_learned` |
+| Diagnostic: commands restricted to the eval episode's demonstration frames (does the scoring work given good candidates?) | `leom.evaluate --method hier --search demo` | `planner.CommandPlanner.plan_demo` |
 | Phase 3: ablations, perturbations, data-fraction sweep, controller swap | `run_cluster.sh ablate swap` | |
 
 Every run appends a row to `results/<task>/*.csv` (`$LEOM_RESULTS` moves the
@@ -103,8 +105,9 @@ certification tiers, revisions by trigger, and real-hop calibration.
 * **Stored data at test time.** The plan's planner stores nothing, but this one
   samples its command proposals from the training latents (a 192-dim vector per
   frame, not frames). `evaluate` reports `bank_rows` and `ngc_nodes` so the
-  memory comparison with Metro-WM is honest. Replacing the bank with a learned
-  proposal is open.
+  memory comparison with Metro-WM is honest. `--search learned` proposes commands
+  with a learned head but still snaps them to bank latents; `--snap 0` uses the raw
+  proposals and needs no bank.
 
 ## The stage-2 loop (`train_option`)
 
