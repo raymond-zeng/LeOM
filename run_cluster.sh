@@ -86,7 +86,7 @@ ablate)  # Phase 2 gate + Phase 3 ablations at offset 100 (one factor at a time)
   # Phase 2 gate: unconstrained command search vs search restricted to dataset continuations
   $RUN leom.evaluate $COMMON --search restricted --tag gate_restricted
   $RUN leom.evaluate $COMMON --score commanded --tag abl_commanded
-  for c in l2 hilbert qrl ngc; do $RUN leom.evaluate $COMMON --cost $c --tag abl_cost_$c; done
+  for c in l2 dH qrl ngc; do $RUN leom.evaluate $COMMON --cost $c --tag abl_cost_$c; done  # default: hilbert
   $RUN leom.evaluate $COMMON --p-hi 1.01 --p-lo 1.01 --tag abl_always_search
   $RUN leom.evaluate $COMMON --p-hi 0.0 --tag abl_always_pi
   $RUN leom.evaluate $COMMON --online-finetune 20 --tag abl_realhop_ft

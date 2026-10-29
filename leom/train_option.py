@@ -102,6 +102,8 @@ def main():
     ap.add_argument('--pair-frac', type=float, default=0.3)
     ap.add_argument('--coverage-episodes', type=int, default=256)
     ap.add_argument('--coverage-steps', type=int, default=30)
+    ap.add_argument('--plan-cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH'),
+                    help="the coverage planner's cost; match evaluate's --cost")
     # models
     ap.add_argument('--n-modes', type=int, default=1)
     ap.add_argument('--hidden', type=int, default=1024)
@@ -212,7 +214,7 @@ def main():
         # coverage: run the hierarchy inside the frozen model, harvest where it searched
         om.eval()
         dH.eval()
-        planner = CommandPlanner(om, make_cost('dH', {'dH': dH}), buf.z, pcfg)
+        planner = CommandPlanner(om, make_cost(args.plan_cost, {**heads, 'dH': dH}), buf.z, pcfg)
         agent = HierAgent(ll, pi, om, planner, proposal=proposal, pairs=pairs)
         im = imagined_episodes(ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen)
         evaluate(step, rnd, {

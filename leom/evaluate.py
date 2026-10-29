@@ -151,15 +151,17 @@ def main():
     ap.add_argument('--budget', type=int, default=50, help='env steps')
     ap.add_argument('--seed', type=int, default=0)
     # planning
-    ap.add_argument('--cost', default='dH', choices=('l2', 'qrl', 'hilbert', 'dH', 'ngc'))
+    # hilbert until d_H ranks reliably (PushT offset 100: 45% with hilbert vs 4% with dH)
+    ap.add_argument('--cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH', 'ngc'))
     ap.add_argument('--score', default='landing', choices=('landing', 'commanded'))
-    ap.add_argument('--search', default='unconstrained', choices=('unconstrained', 'restricted'),
-                    help='restricted: commands from dataset continuations only (Phase 2 gate partner)')
-    ap.add_argument('--n-hops', type=int, default=3)
+    ap.add_argument('--search', default='unconstrained', choices=('unconstrained', 'restricted', 'demo'),
+                    help='restricted: commands from dataset continuations only (Phase 2 gate partner); '
+                         "demo: only this episode's demonstration latents (diagnostic)")
+    ap.add_argument('--n-hops', type=int, default=PlannerConfig.n_hops)
     # plan score: sum_k (w_tau tau_k - w_fail log p_k) + w_dist cost(landing_k, goal)
-    ap.add_argument('--w-tau', type=float, default=1.0)
-    ap.add_argument('--w-dist', type=float, default=1.0)
-    ap.add_argument('--w-fail', type=float, default=5.0)
+    ap.add_argument('--w-tau', type=float, default=PlannerConfig.w_tau)
+    ap.add_argument('--w-dist', type=float, default=PlannerConfig.w_dist)
+    ap.add_argument('--w-fail', type=float, default=PlannerConfig.w_fail)
     ap.add_argument('--samples', type=int, default=256)
     ap.add_argument('--p-hi', type=float, default=0.8)
     ap.add_argument('--p-lo', type=float, default=0.4)
@@ -225,6 +227,8 @@ def main():
         ens = heads.get('ensemble')
         agent = HierAgent(ll, pi, om, planner, fallback,
                           uncertainty=ens.disagreement if ens is not None else None)
+        if args.search == 'demo':
+            reset_kw = {'oracle': oracle_latents(ll, dataset, episodes, starts, args.goal_offset)}
         if args.online_finetune:
             opt = torch.optim.AdamW(om.parameters(), lr=1e-4)
             seen = {'plans': 0}

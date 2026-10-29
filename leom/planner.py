@@ -23,18 +23,23 @@ from leom.hops import Hops, imagine
 
 @dataclass
 class PlannerConfig:
-    n_hops: int = 3
+    n_hops: int = 5
     samples: int = 256
     elites: int = 32
     iters: int = 3
     support: int = 256  # bank latents kept per query as the proposal
     bank_sample: int = 4096  # bank latents scored per query to pick them
     noise: float = 0.25  # refinement std, in units of the latent std
+    # w_dist 4 / 5 hops: with w_dist 1 / 3 hops the planner took ~2-block hops that
+    # barely progressed (Hilbert shrinks by gamma^k < 1 per block of progress);
+    # PushT offset 100 / 150 went 32 -> 45% / 30 -> 41%
     w_tau: float = 1.0
-    w_dist: float = 1.0
+    w_dist: float = 4.0
     w_fail: float = 5.0
     score: str = 'landing'  # 'landing' | 'commanded'
-    search: str = 'unconstrained'  # | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
+    # 'unconstrained' | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
+    # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
+    search: str = 'unconstrained'
     # certification and monitoring
     p_hi: float = 0.8
     p_lo: float = 0.4
@@ -134,11 +139,29 @@ class CommandPlanner:
         return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
 
     @torch.no_grad()
-    def plan(self, z, g):
+    def plan_demo(self, z, g, demo):
+        """Diagnostic: commands are only this episode's demonstration latents
+        at block stride (the oracle's subgoals, goal last), hops in demo order,
+        scored by the usual objective. Near the oracle's success: the
+        unconstrained candidate pool is what fails; far below it: the scoring."""
+        c = self.cfg
+        B, D, S, K = z.size(0), z.size(1), c.samples * c.iters, c.n_hops
+        # frame 0 is the start state itself: commanding it makes no progress
+        pick = torch.randint(1, demo.size(1), (B, S, K), device=z.device).sort(-1).values
+        cmds = demo.gather(1, pick.view(B, S * K, 1).expand(-1, -1, D)).view(B, S, K, D)
+        cost, pred = self.evaluate(z, g, cmds)
+        b = cost.argmin(1)
+        ar = torch.arange(B, device=z.device)
+        return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
+
+    @torch.no_grad()
+    def plan(self, z, g, demo=None):
         c = self.cfg
         self.calls += 1
         if c.search == 'restricted':
             return self.plan_restricted(z, g)
+        if c.search == 'demo':
+            return self.plan_demo(z, g, demo)
         B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops
         sup = self._support(z, g)  # (B, m, D)
         m = sup.size(1)
@@ -180,8 +203,9 @@ class HierAgent:
         self.proposal = proposal  # CommandProposal to feed planner commands back
         self.pairs = pairs  # PairPool: (state, command) where the search went
 
-    def reset(self, B, device):
+    def reset(self, B, device, oracle: torch.Tensor = None):
         self.B, self.dev = B, device
+        self.demo = oracle  # (B, L, D) demo latents, the only commands under search='demo'
         f = lambda *s, **k: torch.zeros(*s, device=device, **k)
         self.active = f(B, dtype=torch.bool)
         self.cmd = self.pred_land = self.z_start = None
@@ -229,7 +253,8 @@ class HierAgent:
         need = ~self.active
         if need.any():
             idx = torch.nonzero(need).squeeze(-1)
-            cmds, pred = self.planner.plan(z[idx], goal[idx])
+            cmds, pred = self.planner.plan(z[idx], goal[idx],
+                                           None if self.demo is None else self.demo[idx])
             self.counts['plans'] += 1
             self.counts['hops'] += len(idx)
             if self.proposal is not None:
