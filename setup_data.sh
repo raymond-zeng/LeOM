@@ -2,7 +2,7 @@
 # Download any missing datasets and released LeWM checkpoints, then run the tests.
 # Usage: ./setup_data.sh [task ...]   (default: pusht cube; also: tworoom)
 # Run it where there is internet (e.g. a login node); compute nodes then read the files.
-# Everything goes under data/ in this repo ($STABLEWM_HOME overrides): pusht 14 GB,
+# Everything goes under data/ in this repo ($LEOM_DATA moves it): pusht 14 GB,
 # cube 20 GB, tworoom 3.4 GB download -> 13 GB unpacked.
 set -euo pipefail
 cd "$(dirname "$0")"

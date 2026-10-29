@@ -12,7 +12,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # Keep downloads inside the repo: datasets and checkpoints under data/ (both
-# stable-worldmodel and lowlevel.checkpoint_root read STABLEWM_HOME), and the
-# Hugging Face xet chunk cache beside them. Set either variable to override.
-os.environ.setdefault('STABLEWM_HOME', str(ROOT / 'data'))
-os.environ.setdefault('HF_XET_CACHE', str(ROOT / 'data' / 'xet'))
+# stable-worldmodel and lowlevel.checkpoint_root read STABLEWM_HOME, so it is
+# set here even if the shell already sets it), and the Hugging Face xet chunk
+# cache beside them. LEOM_DATA moves data/ (relative paths are from the repo).
+DATA = ROOT / os.environ.get('LEOM_DATA', 'data')
+os.environ['STABLEWM_HOME'] = str(DATA)
+os.environ['HF_XET_CACHE'] = str(DATA / 'xet')

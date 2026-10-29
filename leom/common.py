@@ -46,7 +46,7 @@ def run_tag(**fields) -> str:
 
 
 def results_dir(*parts: str) -> Path:
-    root = Path(os.environ.get('LEOM_RESULTS', ROOT / 'results'))
+    root = ROOT / os.environ.get('LEOM_RESULTS', 'results')  # relative to the repo
     path = root.joinpath(*parts)
     path.mkdir(parents=True, exist_ok=True)
     return path

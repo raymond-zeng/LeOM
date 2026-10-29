@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The plan's critical path on one GPU, then the Phase 1 / Phase 3 comparisons.
 # Usage: TASK=pusht ./run_cluster.sh [stage ...]
-#   stages: lewm encode heads option eval ablate swap lowlevel   (default: encode heads option eval)
+#   stages: lewm encode heads option eval ablate swap lowlevel
+#   default: encode heads option eval, with lewm first when LEWM=scratch
 # Low level (LEWM):
 #   released   the published checkpoint (default)
 #   scratch    train one from random init first (stage lewm: LeWM's recipe, EPOCHS=10 as in its paper), e.g.
-#              LEWM=scratch ./run_cluster.sh lewm encode heads option eval
+#              LEWM=scratch ./run_cluster.sh   (= lewm encode heads option eval)
 #   <run dir>  any trained LeWM, e.g. LEWM=runs/pusht/lowlevel_idm
 # Once trained the low level is frozen: the option model describes pi inside a fixed model.
 # Training stages (lewm, heads, option, lowlevel) keep snapshots plus their latest optimizer state,
@@ -14,6 +15,7 @@
 # Everything stays in this folder: data/ (datasets, checkpoints), latents/, runs/, results/.
 set -euo pipefail
 cd "$(dirname "$0")"
+export PYTHONUNBUFFERED=1  # progress reaches the SLURM log as it happens, and survives a kill
 TASK=${TASK:-pusht}
 SEED=${SEED:-0}
 LEWM=${LEWM:-released}
@@ -35,7 +37,11 @@ LAT=latents/$NAME.pt
 RUNS=runs/$NAME
 HEADS=$RUNS/heads_s$SEED.pt
 OPT=$RUNS/option_s$SEED.pt
-STAGES=${*:-encode heads option eval}
+DEFAULT="encode heads option eval"
+[ "$LEWM" = scratch ] && DEFAULT="lewm $DEFAULT"  # trains it, or skips once trained
+STAGES=${*:-$DEFAULT}
+echo "[run] $TASK, LeWM $CKPT, stages: $STAGES"
+echo "[run] writing under $PWD: ${LEOM_DATA:-data}/ runs/$NAME/ latents/$NAME.pt ${LEOM_RESULTS:-results}/$TASK/"
 
 for stage in $STAGES; do case $stage in
 

@@ -31,9 +31,10 @@ Pinned versions, and why:
   than through `stable-pretraining`, which pulls in Lightning, wandb and more.
 
 Everything a run reads or writes stays inside this folder: datasets and checkpoints
-in `data/` (`leom/__init__.py` sets `STABLEWM_HOME` there unless you set it, along
-with the Hugging Face download cache), latent caches in `latents/`, checkpoints in
-`runs/`, and CSVs in `results/`.
+in `data/` (`leom/__init__.py` points `STABLEWM_HOME` and the Hugging Face download
+cache there, overriding any value already set in the shell; `LEOM_DATA` moves it), latent
+caches in `latents/`, checkpoints in `runs/`, and CSVs in `results/`. `run_cluster.sh`
+prints these locations at the top of the log.
 `./setup_data.sh [task ...]` (default `pusht cube`) downloads whatever is missing with
 `leom.fetch`, checks the dataset has the columns `encode` and `evaluate` read, and
 runs the tests. Run it where there is internet; downloads resume if interrupted.
@@ -48,7 +49,7 @@ runs the tests. Run it where there is internet; downloads resume if interrupted.
 ## Pipeline: plan phase → command
 
 `run_cluster.sh` runs these in order (`TASK=pusht ./run_cluster.sh encode heads option eval`).
-`LEWM=scratch ./run_cluster.sh lewm encode heads option eval` first trains a LeWM from
+`LEWM=scratch ./run_cluster.sh` (stages `lewm encode heads option eval`) first trains a LeWM from
 random init with LeWM's own recipe (10 epochs as in the LeWM paper, about 5 h on PushT;
 `EPOCHS` overrides) and runs everything
 on it, with its own `latents/`, `runs/` and `results/scratch/`. `LEWM=<run dir>` does the same for

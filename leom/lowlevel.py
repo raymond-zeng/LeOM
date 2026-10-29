@@ -261,8 +261,8 @@ def resolve_checkpoint(name: str) -> Path:
             if len(pts) > 1:
                 raise ValueError(f'several .pt files in {base}; name one')
             return pts[0]
-    if '/' not in name:
-        raise FileNotFoundError(name)
+    if name.count('/') != 1:  # not an HF repo id: a local path with nothing there yet
+        raise FileNotFoundError(f'no LeWM checkpoint at {name}')
     local = checkpoint_root() / f'models--{name.replace("/", "--")}'
     local.mkdir(parents=True, exist_ok=True)
     for fname in ('config.json', 'weights.pt'):
