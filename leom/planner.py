@@ -218,6 +218,9 @@ class HierAgent:
         self.counts = {k: 0 for k in (
             'plans', 'hops', 'tier_certified', 'tier_imagined', 'tier_search',
             'arrived', 'timeout', 'surprise', 'uncertain')}
+        if oracle is not None:  # where along the demo each command sits, vs the previous one
+            self.demo_j = torch.zeros(B, dtype=torch.long, device=device)
+            self.counts.update(demo_back=0, demo_stay=0, demo_ahead=0, demo_frames_ahead=0)
 
     def _alloc(self, z):
         if self.cmd is None:
@@ -262,6 +265,14 @@ class HierAgent:
             if self.pairs is not None:
                 self.pairs.add(window.select(idx), cmds)
             cmd, p = cmds[:, 0], pred['p'][:, 0]
+            if self.demo is not None:
+                j = (self.demo[idx] - cmd[:, None]).norm(dim=-1).argmin(1)
+                step = j - self.demo_j[idx]
+                self.counts['demo_back'] += int((step < 0).sum())
+                self.counts['demo_stay'] += int((step == 0).sum())
+                self.counts['demo_ahead'] += int((step > 0).sum())
+                self.counts['demo_frames_ahead'] += int(step.clamp(min=0).sum())
+                self.demo_j[idx] = j
             mode = torch.zeros(len(idx), dtype=torch.long, device=z.device)
             cert = p >= c.p_hi
             mid = (p >= c.p_lo) & ~cert
