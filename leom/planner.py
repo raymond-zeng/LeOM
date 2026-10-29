@@ -40,6 +40,10 @@ class PlannerConfig:
     # 'unconstrained' | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
     # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
     search: str = 'unconstrained'
+    # execute the plan's hops in order up to its best prefix, replanning only after a
+    # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
+    # the same way); otherwise replan after every hop
+    commit: bool = False
     # certification and monitoring
     p_hi: float = 0.8
     p_lo: float = 0.4
@@ -90,6 +94,7 @@ class CommandPlanner:
         gg = g.repeat_interleave(S, 0)
         run = torch.zeros(B * S, device=z.device)
         best = torch.full((B * S,), float('inf'), device=z.device)
+        k_best = torch.zeros(B * S, dtype=torch.long, device=z.device)  # last hop of the best prefix
         taus, ps, lands = [], [], []
         for k in range(K):
             ck = cmds[:, :, k].reshape(B * S, D)
@@ -102,7 +107,9 @@ class CommandPlanner:
                 zk = out['landing']
             else:
                 zk = ck
-            best = torch.minimum(best, run + c.w_dist * self.cost(zk, gg))
+            total = run + c.w_dist * self.cost(zk, gg)
+            k_best = torch.where(total < best, torch.full_like(k_best, k), k_best)
+            best = torch.minimum(best, total)
             taus.append(out['tau'])
             ps.append(p)
             lands.append(out['landing'])
@@ -110,6 +117,7 @@ class CommandPlanner:
             'tau': torch.stack(taus, 1).view(B, S, K),
             'p': torch.stack(ps, 1).view(B, S, K),
             'landing': torch.stack(lands, 1).view(B, S, K, D),
+            'k_best': k_best.view(B, S),
         }
         return best.view(B, S), pred
 
@@ -146,8 +154,15 @@ class CommandPlanner:
         unconstrained candidate pool is what fails; far below it: the scoring."""
         c = self.cfg
         B, D, S, K = z.size(0), z.size(1), c.samples * c.iters, c.n_hops
-        # frame 0 is the start state itself: commanding it makes no progress
-        pick = torch.randint(1, demo.size(1), (B, S, K), device=z.device).sort(-1).values
+        # first hop uniform over frames 1.. (frame 0 is the start state itself), each
+        # later one uniform between the previous hop and the goal. (Sorting K uniform
+        # draws instead makes the first hop the earliest of K, which leaves almost no
+        # plans that start ahead of an agent late in the demo.)
+        L, picks = demo.size(1), [torch.randint(1, demo.size(1), (B, S), device=z.device)]
+        for _ in range(K - 1):
+            prev = picks[-1]
+            picks.append(prev + (torch.rand(B, S, device=z.device) * (L - prev)).long())
+        pick = torch.stack(picks, -1)
         cmds = demo.gather(1, pick.view(B, S * K, 1).expand(-1, -1, D)).view(B, S, K, D)
         cost, pred = self.evaluate(z, g, cmds)
         b = cost.argmin(1)
@@ -215,8 +230,11 @@ class HierAgent:
         self.mode = f(B, dtype=torch.long)  # 0 pi, 1 fallback search
         self.hops = []
         self.hop_preds = []  # (pred_p, pred_tau) per closed hop, for real calibration
+        self.plan = None  # cfg.commit: the current plan's commands and predictions, per env
+        self.plan_next = f(B, dtype=torch.long)
+        self.plan_len = f(B, dtype=torch.long)
         self.counts = {k: 0 for k in (
-            'plans', 'hops', 'tier_certified', 'tier_imagined', 'tier_search',
+            'plans', 'hops', 'committed', 'tier_certified', 'tier_imagined', 'tier_search',
             'arrived', 'timeout', 'surprise', 'uncertain')}
         if oracle is not None:  # where along the demo each command sits, vs the previous one
             self.demo_j = torch.zeros(B, dtype=torch.long, device=device)
@@ -244,6 +262,27 @@ class HierAgent:
         self.hop_preds.append(torch.stack([self.pred_p[rows], self.pred_tau[rows]], 1))
         self.active &= ~rows
 
+    def _track_demo(self, idx, cmd):
+        if self.demo is None:
+            return
+        j = (self.demo[idx] - cmd[:, None]).norm(dim=-1).argmin(1)
+        step = j - self.demo_j[idx]
+        self.counts['demo_back'] += int((step < 0).sum())
+        self.counts['demo_stay'] += int((step == 0).sum())
+        self.counts['demo_ahead'] += int((step > 0).sum())
+        self.counts['demo_frames_ahead'] += int(step.clamp(min=0).sum())
+        self.demo_j[idx] = j
+
+    def _start(self, idx, z, cmd, landing, tau, p, mode):
+        self.cmd[idx] = cmd
+        self.pred_land[idx] = landing
+        self.pred_tau[idx] = tau
+        self.pred_p[idx] = p
+        self.z_start[idx] = z[idx]
+        self.steps[idx] = 0
+        self.mode[idx] = mode
+        self.active[idx] = True
+
     @torch.no_grad()
     def act(self, window, goal):
         c = self.cfg
@@ -251,7 +290,21 @@ class HierAgent:
         self._alloc(z)
         arrived = (z - self.cmd).norm(dim=-1) < c.eps
         limit = torch.ceil(self.pred_tau).long() + c.margin
-        self._close(self.active & (arrived | (self.steps >= limit)), z, arrived)
+        closed = self.active & (arrived | (self.steps >= limit))
+        self._close(closed, z, arrived)
+
+        # cfg.commit: an arrived hop hands pi the plan's next command, no replanning
+        if c.commit and self.plan is not None:
+            nxt = closed & arrived & (self.plan_next < self.plan_len)
+            if nxt.any():
+                r = torch.nonzero(nxt).squeeze(-1)
+                k = self.plan_next[r]
+                self._start(r, z, self.plan['cmd'][r, k], self.plan['landing'][r, k],
+                            self.plan['tau'][r, k], self.plan['p'][r, k], 0)
+                self._track_demo(r, self.plan['cmd'][r, k])
+                self.plan_next[r] += 1
+                self.counts['committed'] += len(r)
+                self.counts['hops'] += len(r)
 
         need = ~self.active
         if need.any():
@@ -264,15 +317,19 @@ class HierAgent:
                 self.proposal.add_planner_commands(cmds.flatten(0, 1))
             if self.pairs is not None:
                 self.pairs.add(window.select(idx), cmds)
+            if c.commit:
+                if self.plan is None:
+                    self.plan = {'cmd': cmds.new_zeros(self.B, *cmds.shape[1:]),
+                                 'landing': cmds.new_zeros(self.B, *cmds.shape[1:]),
+                                 'tau': cmds.new_zeros(self.B, cmds.size(1)),
+                                 'p': cmds.new_zeros(self.B, cmds.size(1))}
+                self.plan['cmd'][idx] = cmds
+                for k in ('landing', 'tau', 'p'):
+                    self.plan[k][idx] = pred[k]
+                self.plan_len[idx] = pred['k_best'] + 1
+                self.plan_next[idx] = 1
             cmd, p = cmds[:, 0], pred['p'][:, 0]
-            if self.demo is not None:
-                j = (self.demo[idx] - cmd[:, None]).norm(dim=-1).argmin(1)
-                step = j - self.demo_j[idx]
-                self.counts['demo_back'] += int((step < 0).sum())
-                self.counts['demo_stay'] += int((step == 0).sum())
-                self.counts['demo_ahead'] += int((step > 0).sum())
-                self.counts['demo_frames_ahead'] += int(step.clamp(min=0).sum())
-                self.demo_j[idx] = j
+            self._track_demo(idx, cmd)
             mode = torch.zeros(len(idx), dtype=torch.long, device=z.device)
             cert = p >= c.p_hi
             mid = (p >= c.p_lo) & ~cert
@@ -287,14 +344,7 @@ class HierAgent:
             if self.fallback is None:
                 mode[:] = 0
             self.counts['tier_search'] += int((mode == 1).sum())
-            self.cmd[idx] = cmd
-            self.pred_land[idx] = pred['landing'][:, 0]
-            self.pred_tau[idx] = pred['tau'][:, 0]
-            self.pred_p[idx] = p
-            self.z_start[idx] = z[idx]
-            self.steps[idx] = 0
-            self.mode[idx] = mode
-            self.active[idx] = True
+            self._start(idx, z, cmd, pred['landing'][:, 0], pred['tau'][:, 0], p, mode)
 
         a = torch.zeros(self.B, self.ll.action_dim, device=z.device)
         for m, ctrl in ((0, self.pi), (1, self.fallback)):
