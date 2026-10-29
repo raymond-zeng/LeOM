@@ -66,7 +66,9 @@ subgoal)  # learned subgoal proposer for the planner (evaluate --search learned)
   ;;
 
 option)  # Phase 2 critical path: option model + d_H in imagination
-  $RUN leom.train_option --task $TASK $L --latents $LAT --heads $HEADS --out $OPT --seed $SEED
+  # coverage rounds search with the learned proposer when it has been trained (stage subgoal)
+  $RUN leom.train_option --task $TASK $L --latents $LAT --heads $HEADS --out $OPT --seed $SEED \
+    $([ -f $SUB ] && echo "--subgoal $SUB")
   ;;
 
 eval)  # Phase 0 ceiling, Phase 1 flat arms, Phase 3 ours, at long offsets

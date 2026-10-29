@@ -37,6 +37,7 @@ from leom.planner import CommandPlanner, HierAgent, PlannerConfig, imagined_epis
 from leom.stage2 import dH_step, evaluate_option_model, label_mask, option_step
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
+from leom.train_subgoal import load_subgoal
 
 
 def build_controller(args, ll, heads, buf):
@@ -104,6 +105,8 @@ def main():
     ap.add_argument('--coverage-steps', type=int, default=30)
     ap.add_argument('--plan-cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH'),
                     help="the coverage planner's cost; match evaluate's --cost")
+    ap.add_argument('--subgoal', help='train_subgoal checkpoint: the coverage planner then proposes '
+                                      'with it (search=learned), as evaluate --search learned does')
     # models
     ap.add_argument('--n-modes', type=int, default=1)
     ap.add_argument('--hidden', type=int, default=1024)
@@ -194,7 +197,9 @@ def main():
     elif args.init:
         evaluate(0, 0, {'note': 'after swap, before re-learning'})
 
-    pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096)
+    pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096,
+                         search='learned' if args.subgoal else 'unconstrained')
+    proposer = load_subgoal(args.subgoal, dev) if args.subgoal else None
     for rnd in range(start, args.rounds + 1):
         new = generate_hops(ll, pi, buf, proposal, args.pool, T, eps, unc, gen=gen,
                             pairs=pairs, pair_frac=args.pair_frac)
@@ -214,7 +219,8 @@ def main():
         # coverage: run the hierarchy inside the frozen model, harvest where it searched
         om.eval()
         dH.eval()
-        planner = CommandPlanner(om, make_cost(args.plan_cost, {**heads, 'dH': dH}), buf.z, pcfg)
+        planner = CommandPlanner(om, make_cost(args.plan_cost, {**heads, 'dH': dH}), buf.z, pcfg,
+                                 proposer=proposer)
         agent = HierAgent(ll, pi, om, planner, proposal=proposal, pairs=pairs)
         im = imagined_episodes(ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen)
         evaluate(step, rnd, {
