@@ -167,6 +167,8 @@ def main():
     ap.add_argument('--weak-disable', default='')
     ap.add_argument('--spacing', type=int, default=2, help='oracle subgoal spacing, blocks')
     ap.add_argument('--margin', type=int, default=2)
+    ap.add_argument('--eps', type=float,
+                    help="arrival radius in latent units (default: the option checkpoint's, else 0.5 x median block gap)")
     # perturbations, fine-tuning, outputs
     ap.add_argument('--action-noise', type=float, default=0.0)
     ap.add_argument('--displace', help='T:M, PushT only')
@@ -195,7 +197,7 @@ def main():
         heads['dH'] = dH
     if args.method in ('hier', 'cem') and args.cost in ('qrl', 'hilbert', 'dH') and args.cost not in heads:
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
-    eps = ocfg['eps'] if ocfg else buf.consecutive_gap(0.5) * 0.5
+    eps = args.eps or (ocfg['eps'] if ocfg else buf.consecutive_gap(0.5) * 0.5)
     pi = HeadController(heads['controller']) if 'controller' in heads else None
     if pi is not None and (args.weak_cap is not None or args.weak_disable):
         dims = [int(d) for d in args.weak_disable.split(',') if d]
@@ -264,14 +266,15 @@ def main():
         'seed': args.seed, 'action_noise': args.action_noise, 'displace': args.displace or '',
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
-        'success_rate': float(res['success_rate']), 'eval_wall_s': wall,
+        'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,
         # test-time memory: dataset latents the planner keeps (command bank), NGC graph nodes
         'bank_rows': len(buf.z) if args.method == 'hier' else 0,
         'ngc_nodes': len(cost.nodes) if hasattr(cost, 'nodes') else 0,
     }
-    if isinstance(agent, HierAgent):
+    if isinstance(agent, (HierAgent, OracleAgent)):
         row.update({f'n_{k}': v for k, v in agent.counts.items()})
+    if isinstance(agent, HierAgent):
         row['om_rows'] = agent.planner.om_rows
         row.update(agent.real_calibration())
         if args.save_hops and agent.real_hops() is not None:

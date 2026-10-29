@@ -14,6 +14,9 @@ from leom import ROOT
 
 def pick_device(pref: str = 'auto') -> torch.device:
     """cuda > mps > cpu unless `pref` names one explicitly."""
+    # fp32 matmuls (eval rollouts and CEM, heads, option model) on TF32 tensor
+    # cores; train_lowlevel already runs in bf16. CUDA only.
+    torch.backends.cuda.matmul.allow_tf32 = True
     if pref != 'auto':
         return torch.device(pref)
     if torch.cuda.is_available():

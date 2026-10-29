@@ -69,8 +69,8 @@ eval)  # Phase 0 ceiling, Phase 1 flat arms, Phase 3 ours, at long offsets
     B=$((2 * off))
     COMMON="--task $TASK $L --latents $LAT --heads $HEADS --goal-offset $off --budget $B --num-eval 100 --seed $SEED"
     $RUN leom.evaluate $COMMON --method pi --tag off$off
-    $RUN leom.evaluate $COMMON --method cem --cost l2 --tag off$off
-    $RUN leom.evaluate $COMMON --method cem --cost qrl --tag off$off
+    $RUN leom.evaluate $COMMON --method cem --cost l2 --tag off${off}_l2
+    $RUN leom.evaluate $COMMON --method cem --cost qrl --tag off${off}_qrl
     for k in 1 2 3 5; do $RUN leom.evaluate $COMMON --method oracle --spacing $k --tag off${off}_k$k; done
     $RUN leom.evaluate $COMMON --method hier --option $OPT --tag off$off --save-hops $RUNS/hops_off${off}_s$SEED.pt
   done

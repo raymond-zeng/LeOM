@@ -324,14 +324,18 @@ class OracleAgent:
         self.oracle = oracle  # (B, L, D) demo latents at block stride, goal last
         self.j = torch.full((B,), min(self.spacing, oracle.size(1) - 1), device=device)
         self.t = torch.zeros(B, dtype=torch.long, device=device)
-        self.counts = {}
+        self.counts = {'arrived': 0, 'timeout': 0}  # how intermediate subgoals were left
 
     def act(self, window, goal):
         z = window.last
         ar = torch.arange(len(z), device=z.device)
         sub = self.oracle[ar, self.j]
-        adv = ((z - sub).norm(dim=-1) < self.eps) | (self.t >= self.spacing + self.margin)
+        hit = (z - sub).norm(dim=-1) < self.eps
+        adv = hit | (self.t >= self.spacing + self.margin)
         last = self.oracle.size(1) - 1
+        live = self.j < last
+        self.counts['arrived'] += int((hit & live).sum())
+        self.counts['timeout'] += int((adv & ~hit & live).sum())
         self.j = torch.where(adv, (self.j + self.spacing).clamp(max=last), self.j)
         self.t = torch.where(adv, torch.zeros_like(self.t), self.t + 1)
         return self.ctrl(window, self.oracle[ar, self.j])
