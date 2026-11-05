@@ -33,9 +33,9 @@ def option_step(om, opt, hops: Hops, idx, keep, w_tau=0.1):
 
 def dH_step(head, dual, opt, dual_opt, hops: Hops, idx, buffer, T_max,
             fail_penalty=5.0, gen=None, **qrl_kw):
-    loss, loss_dual, stats = hop_qrl_step(
-        head, dual, hops.index(idx), buffer, T_max, fail_penalty, gen, **qrl_kw
-    )
+    # T_max and fail_penalty are unused since d_H prices a hop at its own tau;
+    # kept so callers need not change.
+    loss, loss_dual, stats = hop_qrl_step(head, dual, hops.index(idx), buffer, gen, **qrl_kw)
     opt.zero_grad(set_to_none=True)
     dual_opt.zero_grad(set_to_none=True)
     (loss + loss_dual).backward()

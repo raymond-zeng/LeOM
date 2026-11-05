@@ -42,18 +42,28 @@ def data_qrl_step(head, dual, buffer, B, gen=None, same_traj_frac=0.5, **qrl_kw)
     return qrl_loss(head(z, z1), torch.ones(B, device=z.device), head(fa, fb), dual, **qrl_kw)
 
 
-def hop_qrl_step(head, dual, hops: Hops, buffer, T_max, fail_penalty=5.0, gen=None,
-                 same_traj_frac=0.5, **qrl_kw):
-    """Rung 5, d_H: d_H(z0, landing) <= tau, failed hops priced at
-    T_max + penalty; with a quasimetric head the triangle inequality gives
-    d_H(z0, g) <= cost + d_H(landing, g). Push-up includes the commands
-    themselves, so commands pi cannot fulfil end up far."""
-    keep = hops
-    cost = torch.where(keep.success, keep.tau, torch.full_like(keep.tau, T_max + fail_penalty))
-    B = len(keep)
-    fa, fb = push_pairs(buffer, B, same_traj_frac, gen)
-    far = torch.cat([head(fa, fb), head(keep.z0, keep.command)])
-    return qrl_loss(head(keep.z0, keep.landing), cost, far, dual, **qrl_kw)
+def hop_qrl_step(head, dual, hops: Hops, buffer, gen=None, same_traj_frac=0.5, **qrl_kw):
+    """Rung 5, d_H: controller-time over imagined hops.
+
+    Pull-down: every hop gives d_H(z0, landing) <= tau, since pi got there in
+    tau steps whether or not it hit the command (tau = T_max on a timeout).
+    A reached command, within eps of the landing, also gives
+    d_H(z0, command) <= tau. Push-up: random buffer pairs plus the commands pi
+    did not reach. With a quasimetric head the triangle inequality then gives
+    d_H(z0, g) <= tau + d_H(landing, g).
+
+    Reached commands used to be pushed up too. That asked the head to put a
+    command far from z0 while its landing, within eps of it, stayed within
+    tau, so the head stretched the eps-ball between them (on the toy world
+    with eps = 0.2, reached commands sat at 2x tau). That is our best guess
+    for why spearman_dH swung between Push-T runs.
+    """
+    ok = hops.success
+    d_local = torch.cat([head(hops.z0, hops.landing), head(hops.z0[ok], hops.command[ok])])
+    cost = torch.cat([hops.tau, hops.tau[ok]])
+    fa, fb = push_pairs(buffer, len(hops), same_traj_frac, gen)
+    far = torch.cat([head(fa, fb), head(hops.z0[~ok], hops.command[~ok])])
+    return qrl_loss(d_local, cost, far, dual, **qrl_kw)
 
 
 class HilbertTrainer:

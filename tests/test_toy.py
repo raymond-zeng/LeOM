@@ -55,3 +55,30 @@ def test_option_model_and_dH_learn_the_wall():
     R = L + torch.tensor([0.4, 0.0])
     with torch.no_grad():
         assert dH(R, L).mean() > 1.5 * dH(L, R).mean()
+
+
+def test_dH_keeps_reached_commands_close():
+    # a wide success radius, so a reached command can sit well off its landing:
+    # d_H(z0, command) should still be about tau, not stretched past the landing
+    gen = seed_all(0)
+    T, eps = 12, 0.2
+    world, pi = ToyWorld(), greedy()
+    buf = make_buffer(world, 150)
+    prop = CommandProposal(buf, T)
+    hops = generate_hops(world, pi, buf, prop, 8000, T, eps, gen=gen)
+    val = generate_hops(world, pi, buf, prop, 2000, T, eps, gen=gen)
+
+    dH = QuasimetricHead(2, hidden=128, emb=64, components=8)
+    dual = QRLDual()
+    opt_d = torch.optim.AdamW(dH.parameters(), lr=1e-3)
+    opt_l = torch.optim.Adam(dual.parameters(), lr=1e-2)
+    for _ in range(600):
+        idx = torch.randint(len(hops), (512,), generator=gen)
+        dH_step(dH, dual, opt_d, opt_l, hops, idx, buf, T, gen=gen, margin=36, eps=0.5)
+    dH.eval()
+
+    ok = val.success
+    with torch.no_grad():
+        d_cmd = dH(val.z0, val.command)
+    assert d_cmd[ok].mean() < val.tau[ok].mean() + 0.5
+    assert d_cmd[~ok].mean() > 3 * d_cmd[ok].mean()
