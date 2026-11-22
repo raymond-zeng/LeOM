@@ -36,7 +36,8 @@ class PlannerConfig:
     w_tau: float = 1.0
     w_dist: float = 4.0
     w_fail: float = 5.0
-    score: str = 'landing'  # 'landing' | 'commanded'
+    score: str = 'landing'  # 'landing' | 'commanded' | 'progress'
+    p_min: float = 0.0  # reachability constraint for progress score (0: unconstrained)
     # 'unconstrained' | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
     # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
     # | 'learned' (a SubgoalHead proposes each hop, see plan_learned)
@@ -118,9 +119,23 @@ class CommandPlanner:
             if c.score == 'landing':
                 run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
                 zk = out['landing']
+                total = run + c.w_dist * self.cost(zk, gg)
+            elif c.score == 'progress':
+                # Expected-progress utility:
+                # U(c) = p * (V(zk, g) - V(landing, g)) - w_tau * tau - penalty(p < p_min)
+                # Minimizing expected remaining distance:
+                # E[V] = p * V(landing, g) + (1 - p) * V(zk, g)
+                v_curr = self.cost(zk, gg)
+                v_land = self.cost(out['landing'], gg)
+                expected_dist = p * v_land + (1.0 - p) * v_curr
+                zk = out['landing']
+                penalty = torch.zeros_like(p)
+                if c.p_min > 0.0:
+                    penalty = c.w_fail * (c.p_min - p).clamp(min=0.0)
+                total = run + c.w_dist * expected_dist + penalty
             else:
                 zk = ck
-            total = run + c.w_dist * self.cost(zk, gg)
+                total = run + c.w_dist * self.cost(zk, gg)
             k_best = torch.where(total < best, torch.full_like(k_best, k), k_best)
             best = torch.minimum(best, total)
             taus.append(out['tau'])

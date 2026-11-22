@@ -154,7 +154,9 @@ def main():
     # planning
     # hilbert until d_H ranks reliably (PushT offset 100: 45% with hilbert vs 4% with dH)
     ap.add_argument('--cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH', 'ngc'))
-    ap.add_argument('--score', default='landing', choices=('landing', 'commanded'))
+    ap.add_argument('--score', default='landing', choices=('landing', 'commanded', 'progress'))
+    ap.add_argument('--p-min', type=float, default=PlannerConfig.p_min,
+                    help='reachability constraint for --score progress (0: unconstrained)')
     ap.add_argument('--search', default='unconstrained',
                     choices=('unconstrained', 'restricted', 'demo', 'learned'),
                     help='restricted: commands from dataset continuations only (Phase 2 gate partner); '
@@ -227,7 +229,7 @@ def main():
     dataset = swm.data.load_dataset(args.dataset or task['dataset'])
     episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed)
     if args.method == 'hier':
-        cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score,
+        cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
@@ -292,6 +294,7 @@ def main():
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
+            'p_min': args.p_min,
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
             'subgoal': args.subgoal or '', 'snap': args.snap}
            if args.method == 'hier' else {}),
