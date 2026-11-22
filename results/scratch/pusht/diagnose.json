@@ -1,0 +1,18 @@
+{
+  "wall_s": 0.0,
+  "latents": "latents/pusht_scratch.pt",
+  "lewm": "runs/pusht_scratch/lewm",
+  "tag": "",
+  "probe_err_1": 87.92618560791016,
+  "rollout_err_8": 106.96537017822266,
+  "rollout_err_16": 105.97726440429688,
+  "rollout_err_32": 121.04078674316406,
+  "saturation_1": 0.23459486663341522,
+  "saturation_2": 0.4231550693511963,
+  "saturation_5": 0.7526068687438965,
+  "saturation_10": 0.9343200325965881,
+  "saturation_20": 0.9765884280204773,
+  "saturation_40": 1.0300962924957275,
+  "eff_rank": 119.82201385498047,
+  "spearman_l2_datatime": 0.5116796457240808
+}
