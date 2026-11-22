@@ -311,7 +311,12 @@ def main():
         row.update(agent.real_calibration())
         if args.save_hops and agent.real_hops() is not None:
             h = agent.real_hops()
-            torch.save({k: getattr(h, k) for k in h.__dataclass_fields__}, args.save_hops)
+            d = {k: getattr(h, k) for k in h.__dataclass_fields__}
+            if hasattr(agent, 'hop_preds') and agent.hop_preds:
+                preds = torch.cat(agent.hop_preds)
+                d['pred_p'] = preds[:, 0]
+                d['pred_tau'] = preds[:, 1]
+            torch.save(d, args.save_hops)
     if args.method == 'hops' and om is not None:
         from leom.metrics import reliability
 
