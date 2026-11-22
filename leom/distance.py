@@ -141,6 +141,11 @@ def make_cost(name: str, heads: dict | None = None, buffer=None):
     if name in ('qrl', 'hilbert', 'dH'):
         head = heads[name]
         return lambda z, g: head(z, g)
+    if name in ('hilbert_linear', 'hilbert_undiscounted'):
+        head = heads['hilbert']
+        gamma = 0.99
+        log_gamma = np.log(gamma)
+        return lambda z, g: torch.log((1.0 - (1.0 - gamma) * head(z, g)).clamp(min=1e-4)) / log_gamma
     if name == 'ngc':
         return NGC(buffer)
     raise ValueError(f'unknown cost {name!r} (rung 2, CTWM, needs its own encoder)')

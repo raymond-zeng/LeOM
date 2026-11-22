@@ -38,6 +38,7 @@ class PlannerConfig:
     w_fail: float = 5.0
     score: str = 'landing'  # 'landing' | 'commanded' | 'progress'
     p_min: float = 0.0  # reachability constraint for progress score (0: unconstrained)
+    min_hop_dist: float = 0.0  # reject/penalize candidate subgoals with ||c - z|| < min_hop_dist
     # 'unconstrained' | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
     # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
     # | 'learned' (a SubgoalHead proposes each hop, see plan_learned)
@@ -112,6 +113,7 @@ class CommandPlanner:
         taus, ps, lands = [], [], []
         for k in range(K):
             ck = cmds[:, :, k].reshape(B * S, D)
+            z_start = zk
             out = self.om(zk, ck)
             self.om_rows += B * S
             p = torch.sigmoid(out['p_logit'])
@@ -136,6 +138,11 @@ class CommandPlanner:
             else:
                 zk = ck
                 total = run + c.w_dist * self.cost(zk, gg)
+            if c.min_hop_dist > 0.0:
+                dist_hop = torch.linalg.norm(ck - z_start, dim=-1)
+                dist_goal = torch.linalg.norm(gg - z_start, dim=-1)
+                too_short = (dist_hop < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
+                total = total + torch.where(too_short, 1e4, 0.0)
             k_best = torch.where(total < best, torch.full_like(k_best, k), k_best)
             best = torch.minimum(best, total)
             taus.append(out['tau'])
@@ -217,6 +224,18 @@ class CommandPlanner:
             if c.snap:
                 ck = snap_to(ck, nodes, c.snap)
             ck = torch.where(direct[:, None], gg, ck)
+            if c.min_hop_dist > 0.0:
+                dist_goal = torch.linalg.norm(gg - zk, dim=-1)
+                for _retry in range(3):
+                    too_short = (~direct) & (torch.linalg.norm(ck - zk, dim=-1) < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
+                    if not too_short.any():
+                        break
+                    n_short = int(too_short.sum().item())
+                    k_retry = torch.randint(1, self.proposer.k_max + 1, (n_short,), device=z.device)
+                    ck_retry = self.proposer(zk[too_short], gg[too_short], k_retry)
+                    if c.snap:
+                        ck_retry = snap_to(ck_retry, nodes, c.snap)
+                    ck[too_short] = ck_retry
             cmds.append(ck)
             zk = self.om(zk, ck)['landing']
             self.om_rows += len(zk)

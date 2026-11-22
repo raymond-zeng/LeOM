@@ -35,7 +35,7 @@ def analyze_hops(path: str):
     
     # 1. Standard Reliability Diagram Bins
     bins = np.linspace(0.0, 1.0, 6)
-    bin_indices = np.digitize(pred_p, bins) - 1
+    bin_indices = np.clip(np.digitize(pred_p, bins) - 1, 0, len(bins) - 2)
     
     print("\n--- Calibration by Predicted Arrival Probability (p_hat) ---")
     print(f"{'Bin':<15} {'Count':<8} {'Mean p_hat':<12} {'Real Success':<14} {'Gap (Empirical - p_hat)':<25}")

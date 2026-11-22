@@ -79,3 +79,54 @@ def test_progress_scoring_p_min_penalty():
     cost_pmin, _ = planner_pmin.evaluate(z, g, torch.zeros(B, S, K, D))
 
     assert cost_pmin[0, 0] > cost_no_pmin[0, 0] + 30.0
+
+
+def test_min_hop_dist_filtering():
+    B, S, K, D = 1, 2, 1, 2
+    z = torch.zeros(B, D)
+    g = torch.tensor([[10.0, 0.0]])
+
+    # Candidate 0: hop command is at distance 1.0 (< min_hop_dist 3.0)
+    # Candidate 1: hop command is at distance 5.0 (>= min_hop_dist 3.0)
+    cmds = torch.zeros(B, S, K, D)
+    cmds[0, 0, 0] = torch.tensor([1.0, 0.0])
+    cmds[0, 1, 0] = torch.tensor([5.0, 0.0])
+
+    # Both land at 5.0 with same p and tau
+    landings = torch.tensor([[5.0, 0.0], [5.0, 0.0]])
+    p_logits = torch.tensor([5.0, 5.0])
+    taus = torch.tensor([1.0, 1.0])
+
+    om = DummyOptionModel(landings, p_logits, taus)
+    cost = lambda a, b: (a - b).norm(dim=-1)
+    bank = torch.zeros(10, D)
+
+    # Without min_hop_dist
+    cfg_unconstrained = PlannerConfig(n_hops=1, samples=2, min_hop_dist=0.0)
+    planner_uncon = CommandPlanner(om, cost, bank, cfg_unconstrained)
+    cost_uncon, _ = planner_uncon.evaluate(z, g, cmds)
+    assert torch.isclose(cost_uncon[0, 0], cost_uncon[0, 1])
+
+    # With min_hop_dist = 3.0: Candidate 0 gets penalized
+    cfg_filtered = PlannerConfig(n_hops=1, samples=2, min_hop_dist=3.0)
+    planner_filt = CommandPlanner(om, cost, bank, cfg_filtered)
+    cost_filt, _ = planner_filt.evaluate(z, g, cmds)
+    assert cost_filt[0, 0] > cost_filt[0, 1] + 5000.0
+
+
+def test_hilbert_linear_cost():
+    from leom.distance import make_cost
+    gamma = 0.99
+    # Suppose true step distance is 50
+    d_true = 50.0
+    v_discounted = (1.0 - (gamma ** d_true)) / (1.0 - gamma)
+
+    mock_head = lambda z, g: torch.tensor([v_discounted])
+    cost_fn = make_cost('hilbert_linear', heads={'hilbert': mock_head})
+
+    z = torch.zeros(1, 2)
+    g = torch.zeros(1, 2)
+    d_est = cost_fn(z, g)
+
+    assert torch.isclose(d_est, torch.tensor([d_true]), atol=1e-3)
+

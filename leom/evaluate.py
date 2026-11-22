@@ -153,7 +153,7 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     # planning
     # hilbert until d_H ranks reliably (PushT offset 100: 45% with hilbert vs 4% with dH)
-    ap.add_argument('--cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH', 'ngc'))
+    ap.add_argument('--cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'hilbert_linear', 'dH', 'ngc'))
     ap.add_argument('--score', default='landing', choices=('landing', 'commanded', 'progress'))
     ap.add_argument('--p-min', type=float, default=PlannerConfig.p_min,
                     help='reachability constraint for --score progress (0: unconstrained)')
@@ -165,6 +165,8 @@ def main():
     ap.add_argument('--subgoal', help='train_subgoal checkpoint, for --search learned')
     ap.add_argument('--snap', type=int, default=PlannerConfig.snap,
                     help='learned: snap proposals to one of their n nearest bank latents (0: raw)')
+    ap.add_argument('--min-hop-dist', type=float, default=PlannerConfig.min_hop_dist,
+                    help='reject/penalize candidate subgoals with ||c - z|| < min_hop_dist')
     ap.add_argument('--n-hops', type=int, default=PlannerConfig.n_hops)
     # plan score: sum_k (w_tau tau_k - w_fail log p_k) + w_dist cost(landing_k, goal)
     ap.add_argument('--w-tau', type=float, default=PlannerConfig.w_tau)
@@ -215,7 +217,8 @@ def main():
     if args.option:
         om, dH, ocfg = load_option(args.option, dev)
         heads['dH'] = dH
-    if args.method in ('hier', 'cem') and args.cost in ('qrl', 'hilbert', 'dH') and args.cost not in heads:
+    needed_head = 'hilbert' if args.cost in ('hilbert', 'hilbert_linear') else args.cost
+    if args.method in ('hier', 'cem') and args.cost in ('qrl', 'hilbert', 'hilbert_linear', 'dH') and needed_head not in heads:
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
     eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
     pi = HeadController(heads['controller']) if 'controller' in heads else None
@@ -232,6 +235,7 @@ def main():
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
+                            min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             u_max=ocfg.get('u_max', float('inf')))
@@ -294,7 +298,7 @@ def main():
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
-            'p_min': args.p_min,
+            'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist,
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
             'subgoal': args.subgoal or '', 'snap': args.snap}
            if args.method == 'hier' else {}),
