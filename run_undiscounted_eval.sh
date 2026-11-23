@@ -1,11 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=leom-undisc
 #SBATCH --partition=ice-gpu
-#SBATCH --gres=gpu:h100:1
+#SBATCH --gres=gpu:v100:1
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=128G
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=32G
 #SBATCH --time=02:00:00
 #SBATCH --output=%x-%j.log
 
