@@ -62,3 +62,23 @@ def test_loss_cap():
 def test_every_grounding_arm_within_cap(arm):
     reg = registry(arm, 0.09, 0.1, 0.01, 1.0, rollout_steps=5)
     assert reg.n_tunable_encoder() <= 4
+
+
+def test_qrl_loss_lower_bound():
+    from leom.losses import QRLDual, qrl_loss
+    dual = QRLDual()
+    # Upper bound: d_local <= 2.0 (satisfied)
+    d_local = torch.tensor([1.5, 2.0])
+    cost = torch.tensor([2.0, 2.0])
+    d_far = torch.tensor([10.0, 10.0])
+    
+    # Lower bound: d_lower >= 8.0, but d_lower is 4.0 (violates lower bound by 4.0)
+    d_lower = torch.tensor([4.0])
+    cost_lower = torch.tensor([8.0])
+    
+    loss, dual_loss, stats = qrl_loss(d_local, cost, d_far, dual,
+                                      d_lower=d_lower, cost_lower=cost_lower)
+    assert stats['qrl_viol_upper'] == 0.0
+    assert stats['qrl_viol_lower'] == pytest.approx(16.0)
+    assert stats['qrl_viol'] == pytest.approx(16.0)
+

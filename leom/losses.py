@@ -79,17 +79,26 @@ class QRLDual(nn.Module):
 
 
 def qrl_loss(d_local, cost, d_far, dual: QRLDual, eps: float = 0.25,
-             margin: float = 100.0, beta: float = 0.1):
+             margin: float = 100.0, beta: float = 0.1,
+             d_lower: torch.Tensor | None = None, cost_lower: torch.Tensor | None = None):
     """d_local: d(s, s') on transitions with known `cost`; d_far: d on random
-    pairs (push-up, saturating at `margin`). Returns (model loss, dual loss,
-    stats). Minimise both; the dual loss ascends lambda on violation."""
+    pairs (push-up, saturating at `margin`).
+    Optional d_lower, cost_lower: lower-bound constraints d >= cost_lower
+    (e.g. timed-out hops where d(z0, c) >= T_max).
+    Returns (model loss, dual loss, stats). Minimise both; the dual loss ascends
+    lambda on violation."""
     push = F.softplus(margin - d_far, beta=beta).mean()
-    viol = F.relu(d_local - cost).square().mean()
+    viol_upper = F.relu(d_local - cost).square().mean()
+    viol_lower = torch.tensor(0.0, device=d_local.device)
+    if d_lower is not None and len(d_lower) > 0 and cost_lower is not None:
+        viol_lower = F.relu(cost_lower - d_lower).square().mean()
+    viol = viol_upper + viol_lower
     lam = dual.lam
     loss_model = push + lam.detach() * viol
     loss_dual = -lam * (viol.detach() - eps ** 2)
     stats = {
-        'qrl_push': push.item(), 'qrl_viol': viol.item(), 'qrl_lam': lam.item(),
+        'qrl_push': push.item(), 'qrl_viol': viol.item(), 'qrl_viol_upper': viol_upper.item(),
+        'qrl_viol_lower': viol_lower.item(), 'qrl_lam': lam.item(),
         'd_far': d_far.mean().item(),
     }
     return loss_model, loss_dual, stats
