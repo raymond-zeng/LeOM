@@ -527,10 +527,11 @@ class ProposerAgent:
     """Pure subgoal proposer baseline (HIQL / SAGE generator arm):
     queries SubgoalHead directly without option model scoring or candidate search."""
 
-    def __init__(self, controller, proposer, T_max: int = 8, eps: float = 8.8,
+    def __init__(self, controller, proposer, k_step: int = 2, T_max: int = 8, eps: float = 8.8,
                  snap: int = 0, buffer=None):
         self.ctrl = controller
         self.proposer = proposer
+        self.k_step = k_step
         self.T_max = T_max
         self.eps = eps
         self.snap = snap
@@ -565,7 +566,11 @@ class ProposerAgent:
             need &= ~done_t
         if need.any():
             idx = torch.nonzero(need).squeeze(-1)
-            c_prop = self.proposer(z[idx], goal[idx])
+            k = torch.full((len(idx),), self.k_step, dtype=torch.long, device=z.device)
+            try:
+                c_prop = self.proposer(z[idx], goal[idx], k)
+            except TypeError:
+                c_prop = self.proposer(z[idx], goal[idx])
             if self.snap > 0 and self.buffer is not None:
                 c_prop = snap_to(c_prop, self.buffer.z, self.snap)
             self.cmd[idx] = c_prop

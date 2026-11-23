@@ -48,7 +48,10 @@ def encode_dataset(lowlevel, dataset, out_path, extra_keys=('state', 'proprio'),
         for k in extra_keys:
             if k in d:
                 extras[k].append(torch.as_tensor(np.asarray(d[k]), dtype=torch.float32).reshape(T, -1))
+        del d, pix, z
         if log_every and (ep + 1) % log_every == 0:
+            import gc
+            gc.collect()
             print(f'[encode] {ep + 1}/{n_ep} episodes')
     action = torch.cat(acts)
     finite = action[torch.isfinite(action).all(-1)]

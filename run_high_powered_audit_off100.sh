@@ -38,6 +38,7 @@ export LEOM_RESULTS=results/audit_1000
 
 COMMON=(
   --task pusht
+  --lewm runs/pusht_scratch/lewm
   --latents "$LAT"
   --heads "$HEADS"
   --goal-offset 100

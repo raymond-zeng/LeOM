@@ -40,6 +40,7 @@ for off in 50 150; do
   B=$((2 * off))
   COMMON=(
     --task pusht
+    --lewm runs/pusht_scratch/lewm
     --latents "$LAT"
     --heads "$HEADS"
     --goal-offset "$off"
