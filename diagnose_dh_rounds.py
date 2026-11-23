@@ -24,7 +24,7 @@ def run_audit(latents_path: str, heads_path: str, rounds_dir: str, real_hops_pat
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"[audit] Using device: {dev}")
     
-    buf = LatentBuffer.load(latents_path)
+    buf = LatentBuffer.load(latents_path, device=dev)
     heads_ck = torch.load(heads_path, map_location=dev)
     
     # Load heads
