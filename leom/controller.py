@@ -82,7 +82,8 @@ class ModelCEMController(Controller):
 
 
 class Weakened(Controller):
-    """Caps per-env-step action magnitude and/or disables env action dims.
+    """Caps per-env-step action magnitude, applies directional/anisotropic scaling,
+    and/or disables env action dims.
 
     Works in normalised units; a disabled raw dim is pinned to the normalised
     value of raw 0, i.e. -mean / std.
@@ -90,13 +91,18 @@ class Weakened(Controller):
 
     def __init__(self, base: Controller, frameskip: int, env_action_dim: int,
                  max_norm: float | None = None, disabled_dims=(),
-                 action_mean=None, action_std=None):
+                 action_mean=None, action_std=None,
+                 aniso_dim: int | None = None, aniso_scale: float = 1.0,
+                 aniso_sign: int = -1):
         self.base = base
         self.fs, self.ad = frameskip, env_action_dim
         self.max_norm = max_norm
         self.disabled = list(disabled_dims)
         if self.disabled:
             self.zero = (-action_mean / action_std)[self.disabled]
+        self.aniso_dim = aniso_dim
+        self.aniso_scale = aniso_scale
+        self.aniso_sign = aniso_sign
 
     def __call__(self, window, command):
         a = self.base(window, command).view(-1, self.fs, self.ad).clone()
@@ -105,6 +111,10 @@ class Weakened(Controller):
             a = a * (self.max_norm / n).clamp(max=1.0)
         if self.disabled:
             a[..., self.disabled] = self.zero.to(a)
+        if self.aniso_dim is not None and self.aniso_scale != 1.0:
+            val = a[..., self.aniso_dim]
+            mask = (val < 0) if self.aniso_sign < 0 else (val > 0)
+            a[..., self.aniso_dim] = torch.where(mask, val * self.aniso_scale, val)
         return a.flatten(1)
 
 

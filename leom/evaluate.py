@@ -210,6 +210,9 @@ def main():
     ap.add_argument('--cem-iters', type=int, default=30)
     ap.add_argument('--weak-cap', type=float, default=None, help='controller swap: weakened pi')
     ap.add_argument('--weak-disable', default='')
+    ap.add_argument('--weak-aniso-dim', type=int, default=None, help='anisotropic controller swap: action dim to throttle')
+    ap.add_argument('--weak-aniso-scale', type=float, default=1.0, help='anisotropic throttle factor (< 1.0)')
+    ap.add_argument('--weak-aniso-sign', type=int, default=-1, help='direction to throttle (-1 for negative actions, +1 for positive)')
     ap.add_argument('--spacing', type=int, default=2, help='oracle subgoal spacing, blocks')
     ap.add_argument('--margin', type=int, default=2)
     ap.add_argument('--eps', type=float,
@@ -245,10 +248,12 @@ def main():
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
     eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
     pi = HeadController(heads['controller']) if 'controller' in heads else None
-    if pi is not None and (args.weak_cap is not None or args.weak_disable):
+    if pi is not None and (args.weak_cap is not None or args.weak_disable or args.weak_aniso_scale < 1.0):
         dims = [int(d) for d in args.weak_disable.split(',') if d]
         pi = Weakened(pi, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
-                      buf.action_mean, buf.action_std)
+                      buf.action_mean, buf.action_std,
+                      aniso_dim=args.weak_aniso_dim, aniso_scale=args.weak_aniso_scale,
+                      aniso_sign=args.weak_aniso_sign)
     cost = make_cost(args.cost, heads, buf) if args.method in ('hier', 'cem') else None
 
     reset_kw, finetune, agent = {}, None, None

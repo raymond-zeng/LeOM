@@ -203,3 +203,22 @@ def test_proposer_agent():
     assert agent.counts['proposals'] == 2
 
 
+def test_weakened_anisotropic():
+    from leom.controller import Weakened
+
+    class MockBase:
+        def __call__(self, window, command):
+            # 1 batch, fs=2, action_dim=2 -> 4 values: [vx1, vy1, vx2, vy2]
+            # vx1 = -1.0 (negative), vy1 = 2.0, vx2 = 1.0 (positive), vy2 = -0.5
+            return torch.tensor([[-1.0, 2.0, 1.0, -0.5]])
+
+    base = MockBase()
+    # Throttle negative x (dim 0) by 0.2
+    w = Weakened(base, frameskip=2, env_action_dim=2, aniso_dim=0, aniso_scale=0.2, aniso_sign=-1)
+
+    act = w(None, None)
+    # Expected: vx1 throttled to -0.2, vy1 remains 2.0, vx2 remains 1.0, vy2 remains -0.5
+    expected = torch.tensor([[-0.2, 2.0, 1.0, -0.5]])
+    assert torch.allclose(act, expected, atol=1e-5)
+
+

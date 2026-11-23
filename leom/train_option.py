@@ -49,7 +49,9 @@ def build_controller(args, ll, heads, buf):
     if args.controller == 'weak':
         dims = [int(d) for d in args.weak_disable.split(',') if d]
         ctrl = Weakened(ctrl, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
-                        buf.action_mean, buf.action_std)
+                        buf.action_mean, buf.action_std,
+                        aniso_dim=args.weak_aniso_dim, aniso_scale=args.weak_aniso_scale,
+                        aniso_sign=args.weak_aniso_sign)
     return ctrl
 
 
@@ -88,6 +90,9 @@ def main():
     ap.add_argument('--controller', default='head', choices=('head', 'cem', 'head+cem', 'weak'))
     ap.add_argument('--weak-cap', type=float, default=None, help='max per-step action norm (normalised)')
     ap.add_argument('--weak-disable', default='', help='env action dims to pin at raw 0, e.g. "1"')
+    ap.add_argument('--weak-aniso-dim', type=int, default=None, help='anisotropic controller swap: action dim to throttle')
+    ap.add_argument('--weak-aniso-scale', type=float, default=1.0, help='anisotropic throttle factor (< 1.0)')
+    ap.add_argument('--weak-aniso-sign', type=int, default=-1, help='direction to throttle (-1 for negative actions, +1 for positive)')
     ap.add_argument('--cem-samples', type=int, default=64)
     ap.add_argument('--cem-iters', type=int, default=2)
     ap.add_argument('--cem-horizon', type=int, default=3)
