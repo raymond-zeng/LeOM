@@ -20,9 +20,10 @@ from leom.distance import make_cost
 from leom.train_option import ladder_eval
 
 
-def run_audit(latents_path: str, heads_path: str, rounds_dir: str, real_hops_path: str = None):
+def run_audit(latents_path: str, heads_path: str, rounds_dir: str, real_hops_path: str = None, prefix: str = 'option_pr1_s0'):
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"[audit] Using device: {dev}")
+    print(f"[audit] Checking prefix: {prefix} in {rounds_dir}")
     
     buf = LatentBuffer.load(latents_path, device=dev)
     heads_ck = torch.load(heads_path, map_location=dev)
@@ -55,8 +56,8 @@ def run_audit(latents_path: str, heads_path: str, rounds_dir: str, real_hops_pat
     print(f"{'Round':<7} {'Spearman dH':<13} {'Spearman Hilb':<15} {'Asym dH':<10} {'Viol MSE (Val)':<16} {'Viol % (Val)':<14} {'Viol MSE (Real)':<16} {'Viol % (Real)':<14}")
     print("=" * 95)
 
-    for r in [5, 6, 7, 8, 9, 10]:
-        ck_path = Path(rounds_dir) / f"option_pr1_s0.round{r}.pt"
+    for r in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]:
+        ck_path = Path(rounds_dir) / f"{prefix}.round{r}.pt"
         if not ck_path.exists():
             continue
         ck = torch.load(ck_path, map_location=dev)
@@ -99,9 +100,10 @@ def main():
     ap.add_argument('--latents', default='latents/pusht_scratch.pt')
     ap.add_argument('--heads', default='runs/pusht_scratch/heads_s0.pt')
     ap.add_argument('--rounds-dir', default='runs/pusht_scratch')
+    ap.add_argument('--prefix', default='option_pr1_s0')
     ap.add_argument('--real-hops', default='results/undiscounted_eval/pusht/hops_dh_w4p0_minhop_s0.pt')
     args = ap.parse_args()
-    run_audit(args.latents, args.heads, args.rounds_dir, args.real_hops)
+    run_audit(args.latents, args.heads, args.rounds_dir, args.real_hops, prefix=args.prefix)
 
 
 if __name__ == '__main__':
