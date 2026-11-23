@@ -29,7 +29,7 @@ from leom.controller import Weakened, make_controller
 from leom.data import LatentBuffer
 from leom.distance import make_cost
 from leom.heads import OptionModel, QuasimetricHead
-from leom.hops import SOURCES, CommandProposal, PairPool, generate_hops
+from leom.hops import SOURCES, CommandProposal, PairPool, generate_hops, generate_chained_hops
 from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import load_lewm
 from leom.metrics import anchor_candidates, per_anchor_spearman, reliability
@@ -98,6 +98,8 @@ def main():
     ap.add_argument('--rounds', type=int, default=10)
     ap.add_argument('--steps-per-round', type=int, default=4000)
     ap.add_argument('--keep-pools', type=int, default=3, help='rounds of hops kept for training')
+    ap.add_argument('--chained-hops', type=int, default=0, help='chained multi-hop rollouts per round for dH training')
+    ap.add_argument('--chain-len', type=int, default=2, help='length of hop chain (e.g. 2)')
     ap.add_argument('--u-max-q', type=float, default=0.9,
                     help='mask hops above this quantile of summed disagreement (1 = keep all)')
     ap.add_argument('--pair-frac', type=float, default=0.3)
@@ -180,7 +182,7 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     state_path = out.with_name(f'{out.stem}.state.pt')
     parts = {'option_model': om, 'dH': dH, 'opt': opt, 'dual': dual, 'dual_opt': dual_opt}
-    pools, step, u_max, start = [], 0, float('inf'), 1
+    pools, chained_pools, step, u_max, start = [], [], 0, float('inf'), 1
     if state_path.exists():  # rerun after a timed-out job: continue after the last round
         st = torch.load(state_path, map_location=dev, weights_only=True)
         for k, m in parts.items():
@@ -210,12 +212,25 @@ def main():
         for p in pools[1:]:
             hops = hops.cat(p)
         keep = label_mask(hops, u_max)
+        
+        chained_hops = None
+        if args.chained_hops > 0:
+            new_chained, _ = generate_chained_hops(ll, pi, buf, proposal, args.chained_hops, T, eps,
+                                                   chain_len=args.chain_len, gen=gen)
+            chained_pools = (chained_pools + [new_chained])[-args.keep_pools:]
+            chained_hops = chained_pools[0]
+            for cp in chained_pools[1:]:
+                chained_hops = chained_hops.cat(cp)
+
         for _ in range(args.steps_per_round):
             step += 1
             idx = torch.randint(len(hops), (args.batch,), generator=gen).to(dev)
             st = option_step(om, opt, hops, idx, keep, args.w_tau)
+            ch_idx = None
+            if chained_hops is not None and len(chained_hops) > 0:
+                ch_idx = torch.randint(len(chained_hops), (min(args.batch, len(chained_hops)),), generator=gen).to(dev)
             st.update(dH_step(dH, dual, opt, dual_opt, hops, idx, buf, T, args.fail_penalty,
-                              gen, margin=margin))
+                              gen, margin=margin, chained=chained_hops, chained_idx=ch_idx))
         # coverage: run the hierarchy inside the frozen model, harvest where it searched
         om.eval()
         dH.eval()

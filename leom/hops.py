@@ -69,6 +69,104 @@ def imagine(lowlevel: LowLevel, controller, window: Window, command: torch.Tenso
     return landing, tau, done, unc
 
 
+@torch.no_grad()
+def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torch.Tensor,
+                  T_max: int, eps: float, uncertainty=None):
+    """Run the controller sequentially along a chain of subgoals (K, B, D).
+    
+    When row i reaches commands[k, i] within eps, it transitions to commands[k+1, i].
+    If it reaches T_max on hop k without arrival, it also transitions (timeout).
+    
+    Returns:
+        chained_hop: Hops dataclass for (z0 -> final landing) with cumulative tau
+        single_hops: list of K Hops dataclasses for the individual sub-hops
+    """
+    K, B, D = commands.shape
+    dev = commands.device
+    
+    hop_idx = torch.zeros(B, dtype=torch.long, device=dev)
+    hop_timer = torch.zeros(B, device=dev)
+    total_tau = torch.zeros(B, device=dev)
+    chain_done = torch.zeros(B, dtype=torch.bool, device=dev)
+    
+    # Track per-hop statistics
+    start_states = [torch.empty_like(window.last) for _ in range(K)]
+    landings = [torch.empty_like(window.last) for _ in range(K)]
+    taus = [torch.full((B,), float(T_max), device=dev) for _ in range(K)]
+    successes = [torch.zeros(B, dtype=torch.bool, device=dev) for _ in range(K)]
+    
+    start_states[0] = window.last.clone()
+    w = window
+    max_steps = K * T_max
+    
+    for t in range(max_steps):
+        if chain_done.all():
+            break
+            
+        active = ~chain_done
+        # Current target command for each row
+        curr_cmd = commands[hop_idx.clamp(max=K - 1), torch.arange(B, device=dev)]
+        
+        a = controller(w, curr_cmd)
+        w = lowlevel.step(w, a)
+        
+        hop_timer[active] += 1
+        total_tau[active] += 1
+        
+        dist = (w.last - curr_cmd).norm(dim=-1)
+        arrived = active & (dist < eps)
+        timeout = active & (hop_timer >= T_max)
+        transition = arrived | timeout
+        
+        if transition.any():
+            for i in torch.where(transition)[0]:
+                k = hop_idx[i].item()
+                landings[k][i] = w.last[i]
+                taus[k][i] = hop_timer[i]
+                successes[k][i] = arrived[i]
+                
+                if k + 1 < K:
+                    hop_idx[i] = k + 1
+                    hop_timer[i] = 0
+                    start_states[k + 1][i] = w.last[i]
+                else:
+                    chain_done[i] = True
+                    
+    # Any row that did not finish sets final state
+    for k in range(K):
+        unfin = hop_idx == k
+        if unfin.any():
+            landings[k][unfin] = w.last[unfin]
+            taus[k][unfin] = hop_timer[unfin].clamp(min=1.0)
+            successes[k][unfin] = (w.last[unfin] - commands[k, unfin]).norm(dim=-1) < eps
+            
+    final_landing = landings[K - 1]
+    final_success = (final_landing - commands[K - 1]).norm(dim=-1) < eps
+    
+    # Pack individual sub-hops
+    single_hops = []
+    for k in range(K):
+        single_hops.append(Hops(
+            z0=start_states[k],
+            command=commands[k],
+            landing=landings[k],
+            tau=taus[k],
+            success=successes[k],
+            unc=torch.zeros(B, device=dev)
+        ))
+        
+    chained_hop = Hops(
+        z0=start_states[0],
+        command=commands[K - 1],
+        landing=final_landing,
+        tau=total_tau,
+        success=final_success,
+        unc=torch.zeros(B, device=dev)
+    )
+    
+    return chained_hop, single_hops
+
+
 class CommandProposal:
     """Commands for stage 2: a latent 1..T_max blocks later in the same
     trajectory, a latent from another trajectory, a perturbed later latent, a
@@ -117,6 +215,24 @@ class CommandProposal:
             j = torch.randint(len(self.planner), (int(plan.sum()),), generator=gen).to(dev)
             c[plan] = self.planner[j]
         return c, src
+
+    def sample_chain(self, start_rows: torch.Tensor, chain_len: int = 2, gen=None):
+        """Sample a sequence of chain_len subgoals along trajectory futures with optional perturbation.
+        Returns tensor of shape (chain_len, B, D)."""
+        B, dev = len(start_rows), start_rows.device
+        cmds = []
+        curr_offset = torch.zeros(B, dtype=torch.long, device=dev)
+        for step in range(chain_len):
+            k = torch.randint(1, self.T_max + 1, (B,), generator=gen).to(dev)
+            curr_offset = curr_offset + k
+            c = self.buf.z[self.buf.future(start_rows, curr_offset)].clone()
+            # 20% perturbation to explore around the demonstration path
+            pert = torch.rand(B, generator=gen).to(dev) < 0.2
+            if pert.any():
+                noise = torch.randn(int(pert.sum()), c.size(1), generator=gen).to(dev)
+                c[pert] = c[pert] + self.sigma * self.std * noise
+            cmds.append(c)
+        return torch.stack(cmds, dim=0)
 
 
 class PairPool:
@@ -173,3 +289,31 @@ def generate_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandP
         h = Hops(window.last, c, land, tau, ok, unc, src)
         out = h if out is None else out.cat(h)
     return out
+
+
+@torch.no_grad()
+def generate_chained_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandProposal,
+                          n: int, T_max: int, eps: float, chain_len: int = 2, batch: int = 1024,
+                          gen=None) -> tuple[Hops, Hops]:
+    """Generate chained multi-hop rollouts.
+    
+    Returns:
+        chained_hops: Hops spanning (z0 -> final landing) with tau = sum(tau_k)
+        constituent_hops: Hops containing all individual sub-hops
+    """
+    chained_out = None
+    constituent_out = None
+    
+    for i in range(0, n, batch):
+        b = min(batch, n - i)
+        rows = buffer.sample_rows(b, buffer.history, buffer.history - 1, gen)
+        window, start = buffer.window(rows)
+        commands = proposal.sample_chain(start, chain_len=chain_len, gen=gen)
+        
+        ch, singles = imagine_chain(lowlevel, controller, window, commands, T_max, eps)
+        
+        chained_out = ch if chained_out is None else chained_out.cat(ch)
+        for s in singles:
+            constituent_out = s if constituent_out is None else constituent_out.cat(s)
+            
+    return chained_out, constituent_out
