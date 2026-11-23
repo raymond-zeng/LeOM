@@ -49,7 +49,6 @@ def hop_qrl_step(head, dual, hops: Hops, buffer, gen=None, same_traj_frac=0.5,
     Pull-down:
       - Actual landing: d_H(z0, landing) <= tau (no eps-teleport slack to command).
       - Chained hops: d_H(z0, landing_K) <= sum(tau_k) on multi-hop chains.
-      - 1-step data transitions: d_H(z_t, z_{t+1}) <= 1 block from buffer to anchor the metric.
     Push-up:
       - Random buffer pairs (across and within trajectory) pushed toward margin.
     Lower bound:
@@ -60,27 +59,18 @@ def hop_qrl_step(head, dual, hops: Hops, buffer, gen=None, same_traj_frac=0.5,
     d_local = head(hops.z0, hops.landing)
     cost = hops.tau
 
-    # 2. Chained hops pull-down
+    # 2. Chained hops pull-down (multi-scale supervision)
     if chained is not None:
         d_chain = head(chained.z0, chained.landing)
         cost_chain = chained.tau
         d_local = torch.cat([d_local, d_chain])
         cost = torch.cat([cost, cost_chain])
 
-    # 3. 1-step data transitions to anchor the unit distance
-    if buffer is not None and hasattr(buffer, 'sample_rows') and hasattr(buffer, 'frameskip'):
-        b_step = min(len(hops), 512)
-        s_rows = buffer.sample_rows(b_step, 2, 0, gen)
-        d_step = head(buffer.z[s_rows], buffer.z[s_rows + buffer.frameskip])
-        cost_step = torch.ones(b_step, device=hops.z0.device)
-        d_local = torch.cat([d_local, d_step])
-        cost = torch.cat([cost, cost_step])
-
-    # 4. Push-up on random pairs only (do NOT push failed single hops to margin=200)
+    # 3. Push-up on random pairs only (do NOT push failed single hops to margin=200)
     fa, fb = push_pairs(buffer, len(hops), same_traj_frac, gen)
     far = head(fa, fb)
 
-    # 5. Lower-bound hinge for timed-out hops: d_H(z0, c) >= T_max
+    # 4. Lower-bound hinge for timed-out hops: d_H(z0, c) >= T_max
     d_lower, cost_lower = None, None
     if (~ok).any():
         d_lower = head(hops.z0[~ok], hops.command[~ok])
