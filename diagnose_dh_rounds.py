@@ -49,7 +49,7 @@ def run_audit(latents_path: str, heads_path: str, rounds_dir: str, real_hops_pat
         }
         print(f"[audit] Loaded real hops: {len(real_hops['z0'])} transitions (mean tau: {real_hops['tau'].mean().item():.2f})")
 
-    gen = torch.Generator(device=dev).manual_seed(42)
+    gen = torch.Generator().manual_seed(42)
     
     print("\n" + "=" * 95)
     print(f"{'Round':<7} {'Spearman dH':<13} {'Spearman Hilb':<15} {'Asym dH':<10} {'Viol MSE (Val)':<16} {'Viol % (Val)':<14} {'Viol MSE (Real)':<16} {'Viol % (Real)':<14}")
