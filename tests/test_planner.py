@@ -130,3 +130,76 @@ def test_hilbert_linear_cost():
 
     assert torch.isclose(d_est, torch.tensor([d_true]), atol=1e-3)
 
+
+def test_prefix_penalty_propagation():
+    # 2-hop plan: Cand 0 has invalid hop 0, valid hop 1.
+    # Cand 1 has valid hop 0, valid hop 1.
+    B, S, K, D = 1, 2, 2, 2
+    z = torch.zeros(B, D)
+    g = torch.tensor([[10.0, 0.0]])
+
+    cmds = torch.zeros(B, S, K, D)
+    # Cand 0: hop 0 is short (1.0), hop 1 is valid (5.0 from landing)
+    cmds[0, 0, 0] = torch.tensor([1.0, 0.0])
+    cmds[0, 0, 1] = torch.tensor([7.0, 0.0])
+    # Cand 1: hop 0 is valid (4.0), hop 1 is valid (4.0)
+    cmds[0, 1, 0] = torch.tensor([4.0, 0.0])
+    cmds[0, 1, 1] = torch.tensor([8.0, 0.0])
+
+    landings = torch.tensor([[2.0, 0.0], [4.0, 0.0], [7.0, 0.0], [8.0, 0.0]])
+    p_logits = torch.full((4,), 5.0)
+    taus = torch.full((4,), 1.0)
+    om = DummyOptionModel(landings, p_logits, taus)
+    cost = lambda a, b: (a - b).norm(dim=-1)
+    bank = torch.zeros(10, D)
+
+    cfg = PlannerConfig(n_hops=2, samples=2, min_hop_dist=3.0)
+    planner = CommandPlanner(om, cost, bank, cfg)
+    cost_res, pred = planner.evaluate(z, g, cmds)
+
+    # Cand 0 must be heavily penalized (> 5000) at its best prefix because hop 0 was short
+    assert cost_res[0, 0] > 5000.0
+    # Cand 1 should be unpenalized and strictly win
+    assert cost_res[0, 1] < 100.0
+    assert cost_res[0, 0] > cost_res[0, 1] + 5000.0
+
+
+def test_proposer_agent():
+    from leom.planner import ProposerAgent
+
+    # Mock controller and proposer
+    ctrl_called = []
+    def mock_ctrl(window, cmd):
+        ctrl_called.append(cmd.clone())
+        return torch.ones(len(cmd), 2)
+
+    def mock_proposer(z, goal):
+        return goal * 0.5
+
+    agent = ProposerAgent(mock_ctrl, mock_proposer, T_max=4, eps=1.0)
+    agent.reset(1, 'cpu')
+
+    class MockWindow:
+        last = torch.zeros(1, 2)
+    win = MockWindow()
+    goal = torch.tensor([[10.0, 0.0]])
+
+    # Act 1: should propose goal * 0.5 = [5.0, 0.0]
+    a1 = agent.act(win, goal)
+    assert len(ctrl_called) == 1
+    assert torch.allclose(ctrl_called[0], torch.tensor([[5.0, 0.0]]))
+    assert agent.counts['proposals'] == 1
+    assert agent.steps[0] == 1
+
+    # Next 3 steps (steps 2, 3, 4): should keep same command (steps increments to 4)
+    for _ in range(3):
+        agent.act(win, goal)
+    assert agent.counts['proposals'] == 1
+    assert agent.steps[0] == 4
+
+    # Step 5: enters with steps=4 >= T_max=4, triggers timeout and new proposal
+    agent.act(win, goal)
+    assert agent.counts['timeout'] == 1
+    assert agent.counts['proposals'] == 2
+
+

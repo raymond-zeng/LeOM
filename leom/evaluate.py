@@ -30,10 +30,10 @@ import torch
 
 from leom.common import CSVLog, fmt, pick_device, results_dir, seed_all
 from leom.controller import HeadController, ModelCEMController, Weakened
-from leom.data import LatentBuffer
+from leom.data import LatentBuffer, episode_split
 from leom.distance import make_cost
 from leom.lowlevel import Window, load_lewm
-from leom.planner import CommandPlanner, FlatAgent, HierAgent, OracleAgent, PlannerConfig
+from leom.planner import CommandPlanner, FlatAgent, HierAgent, OracleAgent, ProposerAgent, PlannerConfig
 from leom.stage2 import finetune_on_real_hops
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
@@ -67,6 +67,10 @@ class LatentPolicy:
         self.n = env.num_envs
         self.window = None
         self.t = 0
+        self.done = np.zeros(self.n, dtype=bool)
+
+    def set_world(self, world):
+        self.world = world
 
     def _encode(self, pix):
         self.encoded += len(pix)
@@ -74,6 +78,10 @@ class LatentPolicy:
 
     def get_action(self, info, **kw):
         n, a_dim = self.n, len(self.mean)
+        if hasattr(self, 'world') and self.world is not None:
+            term = getattr(self.world, 'terminateds', None)
+            if term is not None:
+                self.done = self.done | np.asarray(term, dtype=bool)
         if self.window is None:
             self.window = Window.single(self._encode(info['pixels'][:, -1]), self.ll.action_dim)
             self.z_first = self.window.last
@@ -84,7 +92,7 @@ class LatentPolicy:
             self.window = self.window.push(self.block, z, self.ll.history_size)
         if self.t % self.fs == 0:
             with torch.no_grad():
-                self.block = self.agent.act(self.window, self.goal)
+                self.block = self.agent.act(self.window, self.goal, done=self.done)
             raw = self.block.view(n, self.fs, a_dim).cpu().numpy() * self.std + self.mean
             self.raw = raw
             if self.finetune is not None:
@@ -107,18 +115,29 @@ def displace_pusht(envpool, magnitude, rng):
         u._set_state(st)
 
 
-def eval_starts(dataset, n, goal_offset, seed):
-    """LeWM's protocol: random dataset rows with room for the goal offset."""
+def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=1.0):
+    """Sample start states strictly from held-out validation episodes (default),
+    or across all episodes if split='all'."""
     names = set(dataset.column_names) | set(getattr(dataset, '_schema_names', ()))
     col = 'episode_idx' if 'episode_idx' in names else 'ep_idx'
-    ep = dataset.get_col_data(col)
-    step = dataset.get_col_data('step_idx')
+    ep = np.asarray(dataset.get_col_data(col))
+    step = np.asarray(dataset.get_col_data('step_idx'))
     ids, inv = np.unique(ep, return_inverse=True)
     length = np.zeros(len(ids), dtype=int)
     np.maximum.at(length, inv, step + 1)
-    valid = np.nonzero(step <= length[inv] - goal_offset - 1)[0]
+
+    if split in ('val', 'train'):
+        sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=0)
+        target_ids = set(sp.val if split == 'val' else sp.train)
+        in_split = np.isin(ep, list(target_ids))
+        valid = np.nonzero(in_split & (step <= length[inv] - goal_offset - 1))[0]
+    else:
+        valid = np.nonzero(step <= length[inv] - goal_offset - 1)[0]
+
     rng = np.random.default_rng(seed)
-    pick = np.sort(valid[rng.choice(len(valid), size=n, replace=False)])
+    replace = len(valid) < n
+    pick = rng.choice(len(valid), size=n, replace=replace)
+    pick = np.sort(valid[pick])
     return ep[pick].tolist(), step[pick].tolist()
 
 
@@ -139,7 +158,11 @@ def oracle_latents(lowlevel, dataset, episodes, starts, goal_offset):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--task', default='pusht', choices=sorted(TASKS))
-    ap.add_argument('--method', default='hier', choices=('hier', 'pi', 'cem', 'oracle', 'hops'))
+    ap.add_argument('--method', default='hier', choices=('hier', 'pi', 'cem', 'oracle', 'hops', 'proposer'))
+    ap.add_argument('--eval-split', default='val', choices=('val', 'train', 'all'),
+                    help="eval episode split: 'val' (strictly held-out), 'train', or 'all'")
+    ap.add_argument('--hop-timeout', type=int, default=0,
+                    help="hop deadline in env steps (0: align with T_max; -1: ceil(pred_tau) + margin)")
     ap.add_argument('--lewm')
     ap.add_argument('--dataset')
     ap.add_argument('--latents', required=True, help='for action stats and the command bank')
@@ -230,7 +253,8 @@ def main():
 
     reset_kw, finetune, agent = {}, None, None
     dataset = swm.data.load_dataset(args.dataset or task['dataset'])
-    episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed)
+    episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed,
+                                   split=args.eval_split, val_frac=0.05, frac=args.frac)
     if args.method == 'hier':
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
@@ -238,6 +262,7 @@ def main():
                             min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
+                            hop_timeout=args.hop_timeout,
                             u_max=ocfg.get('u_max', float('inf')))
         if args.search == 'learned' and not args.subgoal:
             raise SystemExit('--search learned needs --subgoal (train it with leom.train_subgoal)')
@@ -262,6 +287,12 @@ def main():
                     with torch.enable_grad():
                         finetune_on_real_hops(om, opt, ag.real_hops(), steps=50, batch=256)
                     om.eval()
+    elif args.method in ('proposer', 'proposer_only'):
+        if not args.subgoal:
+            raise SystemExit('--method proposer needs --subgoal (train it with leom.train_subgoal)')
+        proposer = load_subgoal(args.subgoal, dev)
+        agent = ProposerAgent(pi, proposer, T_max=ocfg['T_max'] if ocfg else 8,
+                              eps=eps, snap=args.snap, buffer=buf)
     elif args.method == 'pi':
         agent = FlatAgent(pi)
     elif args.method == 'cem':
@@ -283,6 +314,7 @@ def main():
                           args.seed, finetune)
     world = swm.World(task['env_name'], num_envs=args.num_eval, image_shape=(224, 224),
                       max_episode_steps=2 * args.budget, **task['env_kwargs'])
+    policy.set_world(world)
     world.set_policy(policy)
 
     t0 = time.time()
@@ -307,9 +339,13 @@ def main():
         # test-time memory: dataset latents the planner keeps (command bank), NGC graph nodes
         'bank_rows': len(buf.z) if args.method == 'hier' else 0,
         'ngc_nodes': len(cost.nodes) if hasattr(cost, 'nodes') else 0,
+        'eval_split': args.eval_split,
     }
-    if isinstance(agent, (HierAgent, OracleAgent)):
+    if isinstance(agent, (HierAgent, OracleAgent, ProposerAgent)):
         row.update({f'n_{k}': v for k, v in agent.counts.items()})
+    if isinstance(agent, ProposerAgent):
+        row['subgoal'] = args.subgoal or ''
+        row['snap'] = args.snap
     if isinstance(agent, HierAgent):
         row['om_rows'] = agent.planner.om_rows
         row.update(agent.real_calibration())

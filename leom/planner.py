@@ -54,6 +54,7 @@ class PlannerConfig:
     margin: int = 2
     T_max: int = 10
     eps: float = 1.0
+    hop_timeout: int = 0  # max steps per executed hop (0: align with T_max; -1: ceil(pred_tau) + margin)
     surprise: float = 2.0  # landing error that counts as a surprise
     u_max: float = float('inf')  # mid-hop uncertainty that triggers a replan
 
@@ -114,6 +115,11 @@ class CommandPlanner:
         for k in range(K):
             ck = cmds[:, :, k].reshape(B * S, D)
             z_start = zk
+            if c.min_hop_dist > 0.0:
+                dist_hop = torch.linalg.norm(ck - z_start, dim=-1)
+                dist_goal = torch.linalg.norm(gg - z_start, dim=-1)
+                too_short = (dist_hop < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
+                run = run + torch.where(too_short, 1e4, 0.0)
             out = self.om(zk, ck)
             self.om_rows += B * S
             p = torch.sigmoid(out['p_logit'])
@@ -138,11 +144,6 @@ class CommandPlanner:
             else:
                 zk = ck
                 total = run + c.w_dist * self.cost(zk, gg)
-            if c.min_hop_dist > 0.0:
-                dist_hop = torch.linalg.norm(ck - z_start, dim=-1)
-                dist_goal = torch.linalg.norm(gg - z_start, dim=-1)
-                too_short = (dist_hop < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
-                total = total + torch.where(too_short, 1e4, 0.0)
             k_best = torch.where(total < best, torch.full_like(k_best, k), k_best)
             best = torch.minimum(best, total)
             taus.append(out['tau'])
@@ -362,18 +363,30 @@ class HierAgent:
         self.active[idx] = True
 
     @torch.no_grad()
-    def act(self, window, goal):
+    def act(self, window, goal, done=None, **kwargs):
         c = self.cfg
         z = window.last
         self._alloc(z)
+        if done is not None:
+            done_t = torch.as_tensor(done, device=z.device, dtype=torch.bool)
+            self.active &= ~done_t
         arrived = (z - self.cmd).norm(dim=-1) < c.eps
-        limit = torch.ceil(self.pred_tau).long() + c.margin
+        if c.hop_timeout > 0:
+            limit = torch.full_like(self.pred_tau, c.hop_timeout).long()
+        elif c.hop_timeout == -1:
+            limit = torch.ceil(self.pred_tau).long() + c.margin
+        else:
+            limit = torch.full_like(self.pred_tau, c.T_max).long()
         closed = self.active & (arrived | (self.steps >= limit))
+        if done is not None:
+            closed &= ~done_t
         self._close(closed, z, arrived)
 
         # cfg.commit: an arrived hop hands pi the plan's next command, no replanning
         if c.commit and self.plan is not None:
             nxt = closed & arrived & (self.plan_next < self.plan_len)
+            if done is not None:
+                nxt &= ~done_t
             if nxt.any():
                 r = torch.nonzero(nxt).squeeze(-1)
                 k = self.plan_next[r]
@@ -385,6 +398,8 @@ class HierAgent:
                 self.counts['hops'] += len(r)
 
         need = ~self.active
+        if done is not None:
+            need &= ~done_t
         if need.any():
             idx = torch.nonzero(need).squeeze(-1)
             cmds, pred = self.planner.plan(z[idx], goal[idx],
@@ -473,7 +488,7 @@ class FlatAgent:
     def reset(self, B, device):
         self.counts = {}
 
-    def act(self, window, goal):
+    def act(self, window, goal, done=None, **kwargs):
         return self.ctrl(window, goal)
 
 
@@ -490,7 +505,7 @@ class OracleAgent:
         self.t = torch.zeros(B, dtype=torch.long, device=device)
         self.counts = {'arrived': 0, 'timeout': 0}  # how intermediate subgoals were left
 
-    def act(self, window, goal):
+    def act(self, window, goal, done=None, **kwargs):
         z = window.last
         ar = torch.arange(len(z), device=z.device)
         sub = self.oracle[ar, self.j]
@@ -498,11 +513,69 @@ class OracleAgent:
         adv = hit | (self.t >= self.spacing + self.margin)
         last = self.oracle.size(1) - 1
         live = self.j < last
+        if done is not None:
+            done_t = torch.as_tensor(done, device=z.device, dtype=torch.bool)
+            live &= ~done_t
         self.counts['arrived'] += int((hit & live).sum())
         self.counts['timeout'] += int((adv & ~hit & live).sum())
         self.j = torch.where(adv, (self.j + self.spacing).clamp(max=last), self.j)
         self.t = torch.where(adv, torch.zeros_like(self.t), self.t + 1)
         return self.ctrl(window, self.oracle[ar, self.j])
+
+
+class ProposerAgent:
+    """Pure subgoal proposer baseline (HIQL / SAGE generator arm):
+    queries SubgoalHead directly without option model scoring or candidate search."""
+
+    def __init__(self, controller, proposer, T_max: int = 8, eps: float = 8.8,
+                 snap: int = 0, buffer=None):
+        self.ctrl = controller
+        self.proposer = proposer
+        self.T_max = T_max
+        self.eps = eps
+        self.snap = snap
+        self.buffer = buffer
+
+    def reset(self, B, device, **kw):
+        self.B, self.dev = B, device
+        self.cmd = None
+        self.steps = torch.zeros(B, dtype=torch.long, device=device)
+        self.active = torch.zeros(B, dtype=torch.bool, device=device)
+        self.counts = {'proposals': 0, 'arrived': 0, 'timeout': 0}
+
+    @torch.no_grad()
+    def act(self, window, goal, done=None, **kwargs):
+        z = window.last
+        if self.cmd is None:
+            self.cmd = torch.zeros_like(z)
+        if done is not None:
+            done_t = torch.as_tensor(done, device=z.device, dtype=torch.bool)
+            self.active &= ~done_t
+        arrived = (z - self.cmd).norm(dim=-1) < self.eps
+        timeout = self.steps >= self.T_max
+        closed = self.active & (arrived | timeout)
+        if done is not None:
+            closed &= ~done_t
+        self.counts['arrived'] += int((closed & arrived).sum())
+        self.counts['timeout'] += int((closed & timeout & ~arrived).sum())
+        self.active &= ~closed
+
+        need = ~self.active
+        if done is not None:
+            need &= ~done_t
+        if need.any():
+            idx = torch.nonzero(need).squeeze(-1)
+            c_prop = self.proposer(z[idx], goal[idx])
+            if self.snap > 0 and self.buffer is not None:
+                c_prop = snap_to(c_prop, self.buffer.z, self.snap)
+            self.cmd[idx] = c_prop
+            self.steps[idx] = 0
+            self.active[idx] = True
+            self.counts['proposals'] += len(idx)
+
+        a = self.ctrl(window, self.cmd)
+        self.steps[self.active] += 1
+        return a
 
 
 @torch.no_grad()
