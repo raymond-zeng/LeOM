@@ -7,7 +7,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=64G
+#SBATCH --mem=128G
 #SBATCH --time=04:00:00
 #SBATCH --output=%x-%j.log
 
@@ -38,8 +38,8 @@ OPT="runs/cube/option_dh_fixed_s0.pt"
 
 # 1. Encode latents
 if [ ! -f "$LAT" ]; then
-  echo "Encoding Cube dataset through released LeWM..."
-  python -m leom.encode --task cube --lewm "$CKPT" --out "$LAT"
+  echo "Encoding Cube dataset through released LeWM (5,000 episodes, 1M frames)..."
+  python -m leom.encode --task cube --lewm "$CKPT" --out "$LAT" --max-episodes 5000
 else
   echo "Latents already cached at $LAT"
 fi

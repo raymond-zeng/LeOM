@@ -151,9 +151,16 @@ def make_cost(name: str, heads: dict | None = None, buffer=None):
     heads = heads or {}
     if name == 'l2':
         return lambda z, g: (z - g).norm(dim=-1)
-    if name in ('qrl', 'hilbert', 'dH'):
+    if name in ('qrl', 'hilbert'):
         head = heads[name]
         return lambda z, g: head(z, g)
+    if name == 'dH':
+        head = heads['dH']
+        def dH_batched(z, g, chunk=32768):
+            if len(z) <= chunk:
+                return head(z, g)
+            return torch.cat([head(z[i:i + chunk], g[i:i + chunk]) for i in range(0, len(z), chunk)])
+        return dH_batched
     if name in ('hilbert_linear', 'hilbert_undiscounted'):
         head = heads['hilbert']
         gamma = 0.99
