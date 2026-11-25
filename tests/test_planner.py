@@ -222,3 +222,78 @@ def test_weakened_anisotropic():
     assert torch.allclose(act, expected, atol=1e-5)
 
 
+def test_direct_goal_gate_and_no_bank():
+    class DualOM(torch.nn.Module):
+        def forward(self, z, c):
+            # High p for z near 0, low p for z near -10
+            close = (z[:, 0] > -1.0)
+            p_logit = torch.where(close, torch.tensor(5.0), torch.tensor(-5.0))
+            return {
+                'landing': c.clone(),
+                'p_logit': p_logit,
+                'tau': torch.full((len(z),), 2.0),
+            }
+
+    class MockProposer(torch.nn.Module):
+        k_max = 4
+
+        def forward(self, z, g, k):
+            return 0.5 * (z + g)
+
+    om = DualOM()
+    cost = lambda a, b: (a - b).norm(dim=-1)
+    cfg = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned',
+                        snap=0, p_direct=0.8)
+    # No bank passed at all (drops the 2.2M store when snap=0)
+    planner = CommandPlanner(om, cost, None, cfg, proposer=MockProposer())
+
+    z = torch.tensor([[0.0, 0.0], [-10.0, 0.0]])
+    g = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    cmds, pred = planner.plan(z, g)
+
+    # Row 0 gated directly to g; Row 1 searched via proposer (midpoint [-4.5, 0.0])
+    assert planner.last_direct.tolist() == [True, False]
+    assert planner.direct_hops == 1
+    assert torch.allclose(cmds[0, 0], g[0])
+    assert pred['k_best'][0].item() == 0
+    # Gate checks B=2 rows once, then only searches the 1 ungated row (S=4, K=2 -> 2*4*2=16 om rows)
+    assert planner.om_rows == 2 + 16
+
+    # Blind commanded ablation bypasses the direct gate
+    cfg_cmd = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned',
+                            snap=0, p_direct=0.8, score='commanded')
+    planner_cmd = CommandPlanner(om, cost, None, cfg_cmd, proposer=MockProposer())
+    planner_cmd.plan(z, g)
+    assert planner_cmd.last_direct.tolist() == [False, False]
+    assert planner_cmd.direct_hops == 0
+
+    # HierAgent with p_direct < p_hi still uses pi (mode=0) without fallback
+    from leom.lowlevel import Window
+    from leom.planner import HierAgent
+
+    class DummyLL:
+        action_dim = 2
+        history_size = 1
+
+    class RecCtrl:
+        def __call__(self, w, cmd):
+            return torch.zeros(len(cmd), 2)
+
+    class BoomFallback:
+        def __call__(self, w, cmd):
+            raise AssertionError('fallback should not run on direct-gated rows')
+
+    # Single close row -> p = sigmoid(5.0) = 0.993, test with p_hi=0.999 > p >= p_direct=0.5
+    cfg_hi = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned',
+                           snap=0, p_direct=0.5, p_hi=0.999, p_lo=0.4)
+    pl_hi = CommandPlanner(om, cost, None, cfg_hi, proposer=MockProposer())
+    ag = HierAgent(DummyLL(), RecCtrl(), om, pl_hi, fallback=BoomFallback())
+    ag.reset(1, 'cpu')
+    ag.act(Window.single(z[:1], 2), g[:1])
+    assert ag.counts['direct'] == 1
+    assert ag.counts['tier_search'] == 0
+    assert ag.mode[0].item() == 0
+
+
+
+

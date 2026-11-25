@@ -80,7 +80,7 @@ def run(n_episodes=300, n_hops=30000, steps=3000, rounds=0, n_tasks=32, T_max=12
     probe_truth = imagine(world, pi, Window.single(zt, 2), ct, T_max, eps)[2].float().mean().item()
     start, goal = crossing_tasks(n_tasks, seed + 1)
     cfg = PlannerConfig(n_hops=3, samples=128, elites=16, iters=3, support=128, bank_sample=2048,
-                        noise=0.1, T_max=T_max, eps=eps, surprise=0.05)
+                        noise=0.1, T_max=T_max, eps=eps, surprise=0.05, p_direct=0.0)
 
     def crossing(score='landing', cost='dH'):
         planner = CommandPlanner(om, make_cost(cost, {'dH': dH}), buf.z, cfg)

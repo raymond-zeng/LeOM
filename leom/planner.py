@@ -43,7 +43,8 @@ class PlannerConfig:
     # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
     # | 'learned' (a SubgoalHead proposes each hop, see plan_learned)
     search: str = 'unconstrained'
-    snap: int = 8  # 'learned': snap proposals to one of their n nearest bank latents (0: raw)
+    snap: int = 0  # 'learned': snap proposals to one of their n nearest bank latents (0: raw, no bank)
+    p_direct: float = 0.8  # direct-goal gate: command goal directly when om gives p >= p_direct (0: off)
     # execute the plan's hops in order up to its best prefix, replanning only after a
     # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
     # the same way); otherwise replan after every hop
@@ -70,7 +71,7 @@ def snap_to(x, nodes, n, chunk=8192):
 
 
 class CommandPlanner:
-    def __init__(self, option_model, cost, bank: torch.Tensor, cfg: PlannerConfig,
+    def __init__(self, option_model, cost, bank: torch.Tensor | None, cfg: PlannerConfig,
                  extra_proposals=None, support_cost=None, buffer=None, proposer=None):
         self.om = option_model
         self.cost = cost
@@ -80,10 +81,12 @@ class CommandPlanner:
         self.bank = bank
         self.buffer = buffer  # LatentBuffer, needed by search='restricted'
         self.cfg = cfg
-        self.std = bank.std(0)
+        self.std = bank.std(0) if bank is not None and len(bank) > 0 else None
         self.extra = extra_proposals  # (z, g) -> (B, K, D), e.g. H-JEPA predictions
         self.calls = 0
         self.om_rows = 0
+        self.direct_hops = 0
+        self.last_direct = None
 
     def _support(self, z, g):
         c = self.cfg
@@ -208,13 +211,17 @@ class CommandPlanner:
     @torch.no_grad()
     def plan_learned(self, z, g):
         """Commands from the learned subgoal proposer: each hop proposes the latent
-        k ~ U{1..k_max} blocks toward g from the current (predicted) state, snapped
-        to one of its `snap` nearest dataset latents (in-distribution commands are
-        where the option model is calibrated). Sample 0 commands g itself at every
-        hop, so the plan can fall back to pi alone. Random shooting, scored as usual."""
+        k ~ U{1..k_max} blocks toward g from the current (predicted) state. When
+        `snap > 0`, proposals snap to dataset bank latents; with `snap == 0`, raw
+        continuous proposals are used and no latent bank is touched. Sample 0
+        commands g itself at every hop, so the plan can fall back to pi alone."""
         c = self.cfg
         B, D, S, K = z.size(0), z.size(1), c.samples * c.iters, c.n_hops
-        nodes = self.bank[torch.randint(len(self.bank), (c.bank_sample,), device=z.device)]
+        nodes = None
+        if c.snap > 0:
+            if self.bank is None:
+                raise ValueError('snap > 0 requires a latent bank')
+            nodes = self.bank[torch.randint(len(self.bank), (c.bank_sample,), device=z.device)]
         zk, gg, cmds = z.repeat_interleave(S, 0), g.repeat_interleave(S, 0), []
         direct = torch.zeros(B, S, dtype=torch.bool, device=z.device)
         direct[:, 0] = True
@@ -222,7 +229,7 @@ class CommandPlanner:
         for _ in range(K):
             k = torch.randint(1, self.proposer.k_max + 1, (len(zk),), device=z.device)
             ck = self.proposer(zk, gg, k)
-            if c.snap:
+            if c.snap > 0:
                 ck = snap_to(ck, nodes, c.snap)
             ck = torch.where(direct[:, None], gg, ck)
             if c.min_hop_dist > 0.0:
@@ -234,7 +241,7 @@ class CommandPlanner:
                     n_short = int(too_short.sum().item())
                     k_retry = torch.randint(1, self.proposer.k_max + 1, (n_short,), device=z.device)
                     ck_retry = self.proposer(zk[too_short], gg[too_short], k_retry)
-                    if c.snap:
+                    if c.snap > 0:
                         ck_retry = snap_to(ck_retry, nodes, c.snap)
                     ck[too_short] = ck_retry
             cmds.append(ck)
@@ -247,15 +254,16 @@ class CommandPlanner:
         return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
 
     @torch.no_grad()
-    def plan(self, z, g, demo=None):
+    def _search(self, z, g, demo=None):
         c = self.cfg
-        self.calls += 1
         if c.search == 'restricted':
             return self.plan_restricted(z, g)
         if c.search == 'demo':
             return self.plan_demo(z, g, demo)
         if c.search == 'learned':
             return self.plan_learned(z, g)
+        if self.bank is None or self.std is None:
+            raise ValueError(f'search={c.search!r} requires a latent bank')
         B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops
         sup = self._support(z, g)  # (B, m, D)
         m = sup.size(1)
@@ -279,6 +287,38 @@ class CommandPlanner:
         ar = torch.arange(B, device=z.device)
         best_pred = {k: v[ar, b] for k, v in pred.items()}
         return cmds[ar, b], best_pred
+
+    @torch.no_grad()
+    def plan(self, z, g, demo=None):
+        c = self.cfg
+        self.calls += 1
+        B, K, D = z.size(0), c.n_hops, z.size(1)
+        if c.p_direct > 0.0 and c.score != 'commanded':
+            out = self.om(z, g)
+            self.om_rows += B
+            p = torch.sigmoid(out['p_logit'])
+            direct = p >= c.p_direct
+            self.last_direct = direct
+            self.direct_hops += int(direct.sum())
+            if direct.any():
+                cmds = g[:, None].expand(B, K, D).clone()
+                pred = {
+                    'tau': out['tau'][:, None].expand(B, K).clone(),
+                    'p': p[:, None].expand(B, K).clone(),
+                    'landing': out['landing'][:, None].expand(B, K, D).clone(),
+                    'k_best': torch.zeros(B, dtype=torch.long, device=z.device),
+                }
+                if direct.all():
+                    return cmds, pred
+                sub_demo = None if demo is None else demo[~direct]
+                sub_cmds, sub_pred = self._search(z[~direct], g[~direct], sub_demo)
+                cmds[~direct] = sub_cmds
+                for k in pred:
+                    pred[k][~direct] = sub_pred[k]
+                return cmds, pred
+        else:
+            self.last_direct = torch.zeros(B, dtype=torch.bool, device=z.device)
+        return self._search(z, g, demo)
 
 
 class HierAgent:
@@ -313,7 +353,7 @@ class HierAgent:
         self.plan_next = f(B, dtype=torch.long)
         self.plan_len = f(B, dtype=torch.long)
         self.counts = {k: 0 for k in (
-            'plans', 'hops', 'committed', 'tier_certified', 'tier_imagined', 'tier_search',
+            'plans', 'hops', 'direct', 'committed', 'tier_certified', 'tier_imagined', 'tier_search',
             'arrived', 'timeout', 'surprise', 'uncertain')}
         if oracle is not None:  # where along the demo each command sits, vs the previous one
             self.demo_j = torch.zeros(B, dtype=torch.long, device=device)
@@ -422,9 +462,14 @@ class HierAgent:
                 self.plan_len[idx] = pred['k_best'] + 1
                 self.plan_next[idx] = 1
             cmd, p = cmds[:, 0], pred['p'][:, 0]
+            direct = self.planner.last_direct
+            if direct is not None:
+                self.counts['direct'] += int(direct.sum())
             self._track_demo(idx, cmd)
             mode = torch.zeros(len(idx), dtype=torch.long, device=z.device)
             cert = p >= c.p_hi
+            if direct is not None:
+                cert = cert | direct
             mid = (p >= c.p_lo) & ~cert
             self.counts['tier_certified'] += int(cert.sum())
             if mid.any():

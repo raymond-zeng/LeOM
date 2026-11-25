@@ -187,7 +187,9 @@ def main():
                          'learned: proposals from --subgoal')
     ap.add_argument('--subgoal', help='train_subgoal checkpoint, for --search learned')
     ap.add_argument('--snap', type=int, default=PlannerConfig.snap,
-                    help='learned: snap proposals to one of their n nearest bank latents (0: raw)')
+                    help='learned: snap proposals to one of their n nearest bank latents (0: raw, no bank)')
+    ap.add_argument('--p-direct', type=float, default=PlannerConfig.p_direct,
+                    help='direct-goal gate: command goal directly when om gives p >= p_direct (0: off)')
     ap.add_argument('--min-hop-dist', type=float, default=PlannerConfig.min_hop_dist,
                     help='reject/penalize candidate subgoals with ||c - z|| < min_hop_dist')
     ap.add_argument('--n-hops', type=int, default=PlannerConfig.n_hops)
@@ -256,7 +258,7 @@ def main():
                       aniso_sign=args.weak_aniso_sign)
     cost = make_cost(args.cost, heads, buf) if args.method in ('hier', 'cem') else None
 
-    reset_kw, finetune, agent = {}, None, None
+    reset_kw, finetune, agent, bank = {}, None, None, None
     dataset = swm.data.load_dataset(args.dataset or task['dataset'])
     episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed,
                                    split=args.eval_split, val_frac=0.05, frac=args.frac)
@@ -264,7 +266,7 @@ def main():
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
-                            min_hop_dist=args.min_hop_dist,
+                            p_direct=args.p_direct, min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             hop_timeout=args.hop_timeout,
@@ -272,7 +274,11 @@ def main():
         if args.search == 'learned' and not args.subgoal:
             raise SystemExit('--search learned needs --subgoal (train it with leom.train_subgoal)')
         proposer = load_subgoal(args.subgoal, dev) if args.subgoal else None
-        planner = CommandPlanner(om, cost, buf.z, cfg, buffer=buf, proposer=proposer,
+        need_bank = (args.search in ('unconstrained', 'restricted')
+                     or (args.search == 'learned' and args.snap > 0)
+                     or args.cost == 'ngc')
+        bank = buf.z if need_bank else None
+        planner = CommandPlanner(om, cost, bank, cfg, buffer=buf if need_bank else None, proposer=proposer,
                                  support_cost=make_cost('l2') if args.cost == 'ngc' else None)
         fallback = None if args.no_fallback else ModelCEMController(
             ll, horizon=3, samples=64, iters=3, proposal=pi)
@@ -297,7 +303,7 @@ def main():
             raise SystemExit('--method proposer needs --subgoal (train it with leom.train_subgoal)')
         proposer = load_subgoal(args.subgoal, dev)
         agent = ProposerAgent(pi, proposer, T_max=ocfg['T_max'] if ocfg else 8,
-                              eps=eps, snap=args.snap, buffer=buf)
+                              eps=eps, snap=args.snap, buffer=buf if args.snap > 0 else None)
     elif args.method == 'pi':
         agent = FlatAgent(pi)
     elif args.method == 'cem':
@@ -335,14 +341,14 @@ def main():
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
-            'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist,
+            'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist, 'p_direct': args.p_direct,
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
             'subgoal': args.subgoal or '', 'snap': args.snap}
            if args.method == 'hier' else {}),
         'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,
         # test-time memory: dataset latents the planner keeps (command bank), NGC graph nodes
-        'bank_rows': len(buf.z) if args.method == 'hier' else 0,
+        'bank_rows': len(bank) if (args.method == 'hier' and bank is not None) else 0,
         'ngc_nodes': len(cost.nodes) if hasattr(cost, 'nodes') else 0,
         'eval_split': args.eval_split,
     }

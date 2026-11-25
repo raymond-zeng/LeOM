@@ -44,39 +44,23 @@ def data_qrl_step(head, dual, buffer, B, gen=None, same_traj_frac=0.5, **qrl_kw)
 
 def hop_qrl_step(head, dual, hops: Hops, buffer, gen=None, same_traj_frac=0.5,
                  chained: Hops | None = None, **qrl_kw):
-    """Rung 5, d_H: controller-time over imagined hops (and optional chained hops).
+    """Rung 5, d_H: controller-time over imagined hops (PR #1 loss).
 
-    Pull-down:
-      - Actual landing: d_H(z0, landing) <= tau (no eps-teleport slack to command).
-      - Chained hops: d_H(z0, landing_K) <= sum(tau_k) on multi-hop chains.
-    Push-up:
-      - Random buffer pairs (across and within trajectory) pushed toward margin.
-    Lower bound:
-      - Timed-out commands: d_H(z0, command) >= T_max via hinge loss (no push-to-200).
+    Pull-down: every hop gives d_H(z0, landing) <= tau, since pi got there in
+    tau steps whether or not it hit the command (tau = T_max on a timeout).
+    A reached command, within eps of the landing, also gives
+    d_H(z0, command) <= tau. Chained hops optionally add d_H(z0, landing_K) <= sum(tau_k).
+    Push-up: random buffer pairs plus the commands pi did not reach.
     """
     ok = hops.success
-    # 1. Pull down only to where pi actually landed (eliminates eps-radius teleport slack)
-    d_local = head(hops.z0, hops.landing)
-    cost = hops.tau
-
-    # 2. Chained hops pull-down (multi-scale supervision)
+    d_local = torch.cat([head(hops.z0, hops.landing), head(hops.z0[ok], hops.command[ok])])
+    cost = torch.cat([hops.tau, hops.tau[ok]])
     if chained is not None:
-        d_chain = head(chained.z0, chained.landing)
-        cost_chain = chained.tau
-        d_local = torch.cat([d_local, d_chain])
-        cost = torch.cat([cost, cost_chain])
-
-    # 3. Push-up on random pairs only (do NOT push failed single hops to margin=200)
+        d_local = torch.cat([d_local, head(chained.z0, chained.landing)])
+        cost = torch.cat([cost, chained.tau])
     fa, fb = push_pairs(buffer, len(hops), same_traj_frac, gen)
-    far = head(fa, fb)
-
-    # 4. Lower-bound hinge for timed-out hops: d_H(z0, c) >= T_max
-    d_lower, cost_lower = None, None
-    if (~ok).any():
-        d_lower = head(hops.z0[~ok], hops.command[~ok])
-        cost_lower = hops.tau[~ok]
-
-    return qrl_loss(d_local, cost, far, dual, d_lower=d_lower, cost_lower=cost_lower, **qrl_kw)
+    far = torch.cat([head(fa, fb), head(hops.z0[~ok], hops.command[~ok])])
+    return qrl_loss(d_local, cost, far, dual, **qrl_kw)
 
 
 class HilbertTrainer:
