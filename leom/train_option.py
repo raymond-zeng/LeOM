@@ -114,6 +114,8 @@ def main():
                     help="the coverage planner's cost; match evaluate's --cost")
     ap.add_argument('--subgoal', help='train_subgoal checkpoint: the coverage planner then proposes '
                                       'with it (search=learned), as evaluate --search learned does')
+    ap.add_argument('--mix-bank', type=float, default=0.0,
+                    help='fraction of coverage planner sequences sampled from support bank')
     # models
     ap.add_argument('--n-modes', type=int, default=1)
     ap.add_argument('--hidden', type=int, default=1024)
@@ -205,7 +207,8 @@ def main():
         evaluate(0, 0, {'note': 'after swap, before re-learning'})
 
     pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096,
-                         search='learned' if args.subgoal else 'unconstrained')
+                         search='learned' if args.subgoal else 'unconstrained',
+                         mix_bank=args.mix_bank)
     proposer = load_subgoal(args.subgoal, dev) if args.subgoal else None
     for rnd in range(start, args.rounds + 1):
         new = generate_hops(ll, pi, buf, proposal, args.pool, T, eps, unc, gen=gen,

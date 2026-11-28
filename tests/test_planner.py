@@ -295,5 +295,56 @@ def test_direct_goal_gate_and_no_bank():
     assert ag.mode[0].item() == 0
 
 
+def test_mix_bank_and_commanded_wfail():
+    class FailBadXOptionModel(torch.nn.Module):
+        def forward(self, z, c):
+            # Commands at y > 0 are detour waypoints that reliably land there; y <= 0 fail
+            ok = c[:, 1] > 0.5
+            p_logit = torch.where(ok, torch.tensor(5.0), torch.tensor(-5.0))
+            landing = torch.where(ok[:, None], c, z)
+            return {'landing': landing, 'p_logit': p_logit, 'tau': torch.full((len(z),), 2.0)}
+
+    class StaleXProposer(torch.nn.Module):
+        k_max = 4
+
+        def forward(self, z, g, k):
+            # Always proposes straight along x (y = 0, blocked!)
+            return torch.stack([0.5 * (z[:, 0] + g[:, 0]), torch.zeros_like(z[:, 1])], -1)
+
+    om = FailBadXOptionModel()
+    cost = lambda a, b: (a - b).norm(dim=-1)
+    # Bank has a clean detour waypoint at (5.0, 2.0)
+    bank = torch.tensor([[5.0, 2.0]] * 8)
+    z = torch.tensor([[0.0, 0.0]])
+    g = torch.tensor([[10.0, 0.0]])
+
+    # Without mix_bank: proposer only offers y=0 -> forced to pick direct/blocked candidate
+    cfg_no_mix = PlannerConfig(n_hops=1, samples=8, iters=1, search='learned',
+                               snap=0, mix_bank=0.0, p_direct=0.0)
+    cmds_no_mix, _ = CommandPlanner(om, cost, None, cfg_no_mix, proposer=StaleXProposer()).plan(z, g)
+    assert cmds_no_mix[0, 0, 1].item() == pytest.approx(0.0)
+
+    # With mix_bank=0.5 (including B=2 batch indexing): each query picks its own corridor detour
+    bank2 = torch.tensor([[5.0, 2.0], [25.0, 2.0]] * 4)
+    z2 = torch.tensor([[0.0, 0.0], [20.0, 0.0]])
+    g2 = torch.tensor([[10.0, 0.0], [30.0, 0.0]])
+    cfg_mix = PlannerConfig(n_hops=1, samples=32, iters=1, search='learned',
+                            snap=0, mix_bank=0.5, bank_sample=32, support=1, p_direct=0.0)
+    cmds_mix, _ = CommandPlanner(om, cost, bank2, cfg_mix, proposer=StaleXProposer()).plan(z2, g2)
+    assert torch.allclose(cmds_mix[:, 0], torch.tensor([[5.0, 2.0], [25.0, 2.0]]))
+
+    # commanded_wfail scores p_logit penalty even when assuming zk = ck (commanded)
+    cfg_cw = PlannerConfig(n_hops=1, samples=2, iters=1, search='learned',
+                           score='commanded_wfail', w_tau=0.0, w_dist=1.0, w_fail=5.0, p_direct=0.8)
+    pl_cw = CommandPlanner(om, cost, bank, cfg_cw, proposer=StaleXProposer())
+    cmds_eval = torch.tensor([[[[5.0, 0.0]], [[5.0, 2.0]]]])  # cand 0 blocked (p~0), cand 1 ok (p~1)
+    score_cw, _ = pl_cw.evaluate(z, g, cmds_eval)
+    assert score_cw[0, 0] > score_cw[0, 1] + 20.0
+    # And score='commanded_wfail' skips direct-goal gate just like 'commanded'
+    pl_cw.plan(z, g)
+    assert pl_cw.direct_hops == 0
+
+
+
 
 

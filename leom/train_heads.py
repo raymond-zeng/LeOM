@@ -148,7 +148,7 @@ def main():
     dual = QRLDual().to(dev)
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
     hil = HilbertTrainer(heads['hilbert']) if 'hilbert' in heads else None
-    eps = args.eps_q * buf.consecutive_gap(0.5)
+    eps = buf.default_eps(args.eps_q)
     out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
     out.parent.mkdir(parents=True, exist_ok=True)
     state_path = out.with_name(f'{out.stem}.state.pt')

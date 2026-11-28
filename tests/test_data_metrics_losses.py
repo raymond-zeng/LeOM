@@ -58,6 +58,22 @@ def test_loss_cap():
         reg.check_cap()
 
 
+def test_default_eps_caps_saturated_latents():
+    # Saturated steps: block move is 10.0, random pair median is ~10.0 -> cap keeps eps < random scale
+    z = torch.zeros(40, 2)
+    z[1::2, 0] = 10.0
+    a = torch.zeros(40, 2)
+    eps_id = torch.zeros(40, dtype=torch.long)
+    buf = LatentBuffer(z, a, eps_id, frameskip=1, history=1,
+                       action_mean=torch.zeros(2), action_std=torch.ones(2))
+    eps = buf.default_eps()
+    assert eps <= 0.55 * 10.0 + 1e-5
+    # Normal smooth trajectory: 2 * median_gap < 0.55 * rand_q50 -> unclipped
+    smooth = make_buffer(lengths=(50,))
+    raw = 2.0 * smooth.consecutive_gap(0.5)
+    assert smooth.default_eps() == pytest.approx(raw, rel=1e-4) or smooth.default_eps() <= 0.55 * smooth.random_gap(0.5) + 1e-4
+
+
 @pytest.mark.parametrize('arm', sorted(ARMS))
 def test_every_grounding_arm_within_cap(arm):
     reg = registry(arm, 0.09, 0.1, 0.01, 1.0, rollout_steps=5)

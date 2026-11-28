@@ -198,5 +198,15 @@ class LatentBuffer:
         gap = (self.z[rows + self.frameskip] - self.z[rows]).norm(dim=-1)
         return float(gap.quantile(q))
 
-    def default_eps(self) -> float:
-        return EPS_SCALE * self.consecutive_gap(0.5)
+    def random_gap(self, q: float = 0.5, n: int = 20000) -> float:
+        """Quantile of ||z_a - z_b|| across random dataset rows."""
+        a = self.random_rows(n)
+        b = self.random_rows(n)
+        return float((self.z[a] - self.z[b]).norm(dim=-1).quantile(q))
+
+    def default_eps(self, scale: float = EPS_SCALE, max_rand_frac: float = 0.55) -> float:
+        """Arrival radius: scale x median block gap, capped below random-pair saturation."""
+        raw = scale * self.consecutive_gap(0.5)
+        if max_rand_frac <= 0.0:
+            return raw
+        return min(raw, max_rand_frac * self.random_gap(0.5))

@@ -36,7 +36,7 @@ class PlannerConfig:
     w_tau: float = 1.0
     w_dist: float = 4.0
     w_fail: float = 5.0
-    score: str = 'landing'  # 'landing' | 'commanded' | 'progress'
+    score: str = 'landing'  # 'landing' | 'commanded' | 'commanded_wfail' | 'progress'
     p_min: float = 0.0  # reachability constraint for progress score (0: unconstrained)
     min_hop_dist: float = 0.0  # reject/penalize candidate subgoals with ||c - z|| < min_hop_dist
     # 'unconstrained' | 'restricted' (Hi-LeWM-style, the Phase 2 gate's partner)
@@ -44,6 +44,7 @@ class PlannerConfig:
     # | 'learned' (a SubgoalHead proposes each hop, see plan_learned)
     search: str = 'unconstrained'
     snap: int = 0  # 'learned': snap proposals to one of their n nearest bank latents (0: raw, no bank)
+    mix_bank: float = 0.0  # 'learned': fraction of candidate sequences sampled from _support bank
     p_direct: float = 0.8  # direct-goal gate: command goal directly when om gives p >= p_direct (0: off)
     # execute the plan's hops in order up to its best prefix, replanning only after a
     # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
@@ -144,6 +145,10 @@ class CommandPlanner:
                 if c.p_min > 0.0:
                     penalty = c.w_fail * (c.p_min - p).clamp(min=0.0)
                 total = run + c.w_dist * expected_dist + penalty
+            elif c.score == 'commanded_wfail':
+                run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
+                zk = ck
+                total = run + c.w_dist * self.cost(zk, gg)
             else:
                 zk = ck
                 total = run + c.w_dist * self.cost(zk, gg)
@@ -212,38 +217,62 @@ class CommandPlanner:
     def plan_learned(self, z, g):
         """Commands from the learned subgoal proposer: each hop proposes the latent
         k ~ U{1..k_max} blocks toward g from the current (predicted) state. When
-        `snap > 0`, proposals snap to dataset bank latents; with `snap == 0`, raw
-        continuous proposals are used and no latent bank is touched. Sample 0
+        `snap > 0`, proposals snap to dataset bank latents; when `mix_bank > 0`,
+        that fraction of candidate sequences draws from `_support(z, g)` instead of
+        the proposer so off-policy detour waypoints remain searchable. Sample 0
         commands g itself at every hop, so the plan can fall back to pi alone."""
         c = self.cfg
         B, D, S, K = z.size(0), z.size(1), c.samples * c.iters, c.n_hops
-        nodes = None
+        nodes = sup = None
+        m_sup = 0
         if c.snap > 0:
             if self.bank is None:
                 raise ValueError('snap > 0 requires a latent bank')
             nodes = self.bank[torch.randint(len(self.bank), (c.bank_sample,), device=z.device)]
+        n_mix = min(S - 1, max(0, int(round(S * c.mix_bank)))) if c.mix_bank > 0.0 else 0
+        if n_mix > 0:
+            if self.bank is None:
+                raise ValueError('mix_bank > 0 requires a latent bank')
+            sup = self._support(z, g)  # (B, m, D)
+            m_sup = sup.size(1)
+
         zk, gg, cmds = z.repeat_interleave(S, 0), g.repeat_interleave(S, 0), []
         direct = torch.zeros(B, S, dtype=torch.bool, device=z.device)
         direct[:, 0] = True
         direct = direct.flatten()
+        mix_mask = torch.zeros(B, S, dtype=torch.bool, device=z.device)
+        if n_mix > 0:
+            mix_mask[:, S - n_mix:] = True
+        mix_mask = mix_mask.flatten()
+        non_direct = ~direct
+
+        def _sample_hop(rows_mask, cur_z, cur_g):
+            out = cur_z.new_empty(int(rows_mask.sum()), D)
+            is_mix = mix_mask[rows_mask]
+            is_prop = ~is_mix
+            if is_prop.any():
+                k = torch.randint(1, self.proposer.k_max + 1, (int(is_prop.sum()),), device=z.device)
+                cp = self.proposer(cur_z[is_prop], cur_g[is_prop], k)
+                if c.snap > 0:
+                    cp = snap_to(cp, nodes, c.snap)
+                out[is_prop] = cp
+            if is_mix.any():
+                idx_mix = torch.nonzero(rows_mask).squeeze(-1)[is_mix]
+                j = torch.randint(m_sup, (len(idx_mix),), device=z.device)
+                out[is_mix] = sup[idx_mix // S, j]
+            return out
+
         for _ in range(K):
-            k = torch.randint(1, self.proposer.k_max + 1, (len(zk),), device=z.device)
-            ck = self.proposer(zk, gg, k)
-            if c.snap > 0:
-                ck = snap_to(ck, nodes, c.snap)
-            ck = torch.where(direct[:, None], gg, ck)
+            ck = gg.clone()
+            if non_direct.any():
+                ck[non_direct] = _sample_hop(non_direct, zk[non_direct], gg[non_direct])
             if c.min_hop_dist > 0.0:
                 dist_goal = torch.linalg.norm(gg - zk, dim=-1)
                 for _retry in range(3):
-                    too_short = (~direct) & (torch.linalg.norm(ck - zk, dim=-1) < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
+                    too_short = non_direct & (torch.linalg.norm(ck - zk, dim=-1) < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
                     if not too_short.any():
                         break
-                    n_short = int(too_short.sum().item())
-                    k_retry = torch.randint(1, self.proposer.k_max + 1, (n_short,), device=z.device)
-                    ck_retry = self.proposer(zk[too_short], gg[too_short], k_retry)
-                    if c.snap > 0:
-                        ck_retry = snap_to(ck_retry, nodes, c.snap)
-                    ck[too_short] = ck_retry
+                    ck[too_short] = _sample_hop(too_short, zk[too_short], gg[too_short])
             cmds.append(ck)
             zk = self.om(zk, ck)['landing']
             self.om_rows += len(zk)
@@ -293,7 +322,7 @@ class CommandPlanner:
         c = self.cfg
         self.calls += 1
         B, K, D = z.size(0), c.n_hops, z.size(1)
-        if c.p_direct > 0.0 and c.score != 'commanded':
+        if c.p_direct > 0.0 and not c.score.startswith('commanded'):
             out = self.om(z, g)
             self.om_rows += B
             p = torch.sigmoid(out['p_logit'])
