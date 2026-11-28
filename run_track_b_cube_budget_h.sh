@@ -20,9 +20,10 @@ export PYTHONUNBUFFERED=1
 module load python/3.12
 module load cuda/13.0
 source .venv/bin/activate
+STAGE="${1:-all}"
 
 echo "=========================================="
-echo "Track B2: Cube Single at SAGE Protocol budget=H (50/100/150)"
+echo "Track B2 ($STAGE): Cube Single at SAGE Protocol budget=H (50/100/150)"
 echo "Job ID: $SLURM_JOB_ID"
 echo "Date: $(date)"
 echo "Node: $(hostname)"
@@ -38,7 +39,14 @@ OPT="runs/cube/option_pr1_s0.pt"
 export LEOM_RESULTS=results/undiscounted_eval
 mkdir -p results/undiscounted_eval/cube
 
-for off in 50 100 150; do
+case "$STAGE" in
+  all) OFFSETS="50 100 150" ;;
+  part1) OFFSETS="50 100" ;;
+  part2) OFFSETS="150" ;;
+  *) echo "Unknown STAGE=$STAGE"; exit 1 ;;
+esac
+
+for off in $OFFSETS; do
   COMMON=(
     --task cube --lewm "$CKPT" --latents "$LAT" --heads "$HEADS"
     --goal-offset "$off" --budget "$off" --num-eval 100 --seed 0 --eval-split val

@@ -19,9 +19,10 @@ export PYTHONUNBUFFERED=1
 module load python/3.12
 module load cuda/13.0
 source .venv/bin/activate
+STAGE="${1:-all}"
 
 echo "=========================================="
-echo "Track A2: Push-T Clean Anisotropic Controller Swap (PR #1 d_H + mix-bank)"
+echo "Track A2 ($STAGE): Push-T Clean Anisotropic Controller Swap (PR #1 d_H + mix-bank)"
 echo "Job ID: $SLURM_JOB_ID"
 echo "Date: $(date)"
 echo "Node: $(hostname)"
@@ -35,7 +36,11 @@ SUB="runs/pusht_scratch/subgoal_s0.pt"
 OPT_STALE="runs/pusht_scratch/option_pr1_s0.pt"
 OPT_ANISO="runs/pusht_scratch/option_aniso_pr1_x0p2_s0.pt"
 
-# 1. Re-learn PR #1 Option Model & d_H in imagination under v_x^- = 0.2 with mix-bank coverage
+export LEOM_RESULTS=results/undiscounted_eval
+mkdir -p results/undiscounted_eval/pusht
+
+# 1. Re-learn PR #1 Option Model & d_H in imagination under v_x^- = 0.2 with mix-bank coverage (part1)
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "part1" ]; then
 if [ ! -f "$OPT_ANISO" ]; then
   echo "Training PR #1 Anisotropic Option Model & d_H (v_x^- = 0.2)..."
   python -m leom.train_option \
@@ -58,13 +63,12 @@ if [ ! -f "$OPT_ANISO" ]; then
 else
   echo "Anisotropic PR #1 checkpoint already exists at $OPT_ANISO"
 fi
+fi
 
-export LEOM_RESULTS=results/undiscounted_eval
-mkdir -p results/undiscounted_eval/pusht
-
-for spec in "50:150" "100:300"; do
-  off="${spec%%:*}"
-  bud="${spec##*:}"
+run_aniso_eval_pair() {
+  local off="$1"
+  local bud="$2"
+  local half="$3"
   COMMON=(
     --task pusht
     --lewm "$LEWM"
@@ -81,14 +85,28 @@ for spec in "50:150" "100:300"; do
   )
 
   echo "------------------------------------------"
-  echo "Push-T Anisotropic Swap Eval (off=$off, B=$bud, N=500)..."
-  python -m leom.evaluate "${COMMON[@]}" --method pi --tag "aniso_pr1_flat_pi_off${off}_b${bud}_s0"
-  python -m leom.evaluate "${COMMON[@]}" --method proposer --subgoal "$SUB" --snap 8 --tag "aniso_pr1_prop_snap8_off${off}_b${bud}_s0"
-  python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_STALE" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_stale_hilbert_off${off}_b${bud}_s0"
-  python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_hilbert_mix0p5_off${off}_b${bud}_s0"
-  python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_dh_snap0_mix0p5_off${off}_b${bud}_s0"
-  python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_dh_snap8_mix0p5_off${off}_b${bud}_s0"
-done
+  echo "Push-T Anisotropic Swap Eval (off=$off, B=$bud, half=$half, N=500)..."
+  if [ "$half" = "all" ] || [ "$half" = "a" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --method pi --tag "aniso_pr1_flat_pi_off${off}_b${bud}_s0"
+    python -m leom.evaluate "${COMMON[@]}" --method proposer --subgoal "$SUB" --snap 8 --tag "aniso_pr1_prop_snap8_off${off}_b${bud}_s0"
+    python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_STALE" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_stale_hilbert_off${off}_b${bud}_s0"
+  fi
+  if [ "$half" = "all" ] || [ "$half" = "b" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_hilbert_mix0p5_off${off}_b${bud}_s0"
+    python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_dh_snap0_mix0p5_off${off}_b${bud}_s0"
+    python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_dh_snap8_mix0p5_off${off}_b${bud}_s0"
+  fi
+}
+
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "part1" ]; then
+  run_aniso_eval_pair 50 150 all
+fi
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "part2" ] || [ "$STAGE" = "part2a" ]; then
+  run_aniso_eval_pair 100 300 a
+fi
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "part2" ] || [ "$STAGE" = "part2b" ]; then
+  run_aniso_eval_pair 100 300 b
+fi
 
 echo "=========================================="
 echo "Track A2 (Push-T Anisotropic Swap) Completed!"

@@ -19,9 +19,10 @@ export PYTHONUNBUFFERED=1
 module load python/3.12
 module load cuda/13.0
 source .venv/bin/activate
+STAGE="${1:-all}"
 
 echo "=========================================="
-echo "Track A1: TwoRoom Fixed eps + PR #1 d_H + Budget=H + Anisotropic Swap"
+echo "Track A1 ($STAGE): TwoRoom Fixed eps + PR #1 d_H + Budget=H + Anisotropic Swap"
 echo "Job ID: $SLURM_JOB_ID"
 echo "Date: $(date)"
 echo "Node: $(hostname)"
@@ -35,7 +36,8 @@ SUB="runs/tworoom/subgoal_s0.pt"
 OPT="runs/tworoom/option_pr1_s0.pt"
 OPT_ANISO="runs/tworoom/option_aniso_pr1_x0p2_s0.pt"
 
-# 1. Train PR #1 Option Model & d_H with fixed default_eps (random-pair capped)
+# 1 & 2. Train PR #1 Option Model + Evaluate budget=H (part1)
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "part1" ]; then
 if [ ! -f "$OPT" ]; then
   echo "Training PR #1 Option Model & d_H on TwoRoom (fixed eps)..."
   python -m leom.train_option \
@@ -86,8 +88,12 @@ for off in 50 75; do
     done
   done
 done
+fi
 
-# 3. TwoRoom Anisotropic Swap (v_x^- = 0.2) in imagination with mix-bank=0.5
+# 3. TwoRoom Anisotropic Swap (v_x^- = 0.2) in imagination with mix-bank=0.5 (part2)
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "part2" ]; then
+export LEOM_RESULTS=results/undiscounted_eval
+mkdir -p results/undiscounted_eval/tworoom
 if [ ! -f "$OPT_ANISO" ]; then
   echo "Training TwoRoom Anisotropic PR #1 Option Model (v_x^- = 0.2)..."
   python -m leom.train_option \
@@ -135,6 +141,7 @@ python -m leom.evaluate "${COMMON_ANISO[@]}" --method hier --option "$OPT" --cos
 python -m leom.evaluate "${COMMON_ANISO[@]}" --method hier --option "$OPT_ANISO" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --tag "tworoom_aniso_relearned_hilbert_mix0p5_off75_b100_s0"
 python -m leom.evaluate "${COMMON_ANISO[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --tag "tworoom_aniso_relearned_dh_snap0_mix0p5_off75_b100_s0"
 python -m leom.evaluate "${COMMON_ANISO[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --mix-bank 0.5 --p-direct 0.8 --tag "tworoom_aniso_relearned_dh_snap8_mix0p5_off75_b100_s0"
+fi
 
 echo "=========================================="
 echo "Track A1 (TwoRoom Fix + Swap) Completed!"
