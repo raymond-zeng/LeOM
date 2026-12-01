@@ -91,9 +91,13 @@ run_aniso_eval_pair() {
     python -m leom.evaluate "${COMMON[@]}" --method proposer --subgoal "$SUB" --snap 8 --tag "aniso_pr1_prop_snap8_off${off}_b${bud}_s0"
     python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_STALE" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_stale_hilbert_off${off}_b${bud}_s0"
   fi
-  if [ "$half" = "all" ] || [ "$half" = "b" ]; then
+  if [ "$half" = "all" ] || [ "$half" = "b" ] || [ "$half" = "b0" ]; then
     python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost hilbert --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_hilbert_mix0p5_off${off}_b${bud}_s0"
+  fi
+  if [ "$half" = "all" ] || [ "$half" = "b" ] || [ "$half" = "b1" ]; then
     python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 0 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_dh_snap0_mix0p5_off${off}_b${bud}_s0"
+  fi
+  if [ "$half" = "all" ] || [ "$half" = "b" ] || [ "$half" = "b2" ]; then
     python -m leom.evaluate "${COMMON[@]}" --method hier --option "$OPT_ANISO" --cost dH --w-dist 4 --search learned --subgoal "$SUB" --snap 8 --mix-bank 0.5 --p-direct 0.8 --min-hop-dist 5.0 --tag "aniso_pr1_relearned_dh_snap8_mix0p5_off${off}_b${bud}_s0"
   fi
 }
@@ -106,6 +110,12 @@ if [ "$STAGE" = "all" ] || [ "$STAGE" = "part2" ] || [ "$STAGE" = "part2a" ]; th
 fi
 if [ "$STAGE" = "all" ] || [ "$STAGE" = "part2" ] || [ "$STAGE" = "part2b" ]; then
   run_aniso_eval_pair 100 300 b
+fi
+if [ "$STAGE" = "part2b1" ]; then
+  run_aniso_eval_pair 100 300 b1
+fi
+if [ "$STAGE" = "part2b2" ]; then
+  run_aniso_eval_pair 100 300 b2
 fi
 
 echo "=========================================="
