@@ -42,6 +42,8 @@ TASKS = {
         'extras': ('state', 'proprio'),
         'callables': PUSHT_CALLABLES,
         'displace': 'pusht',
+        'probe': 'state',  # diagnose's state probe
+        'cem_iters': 30,  # LeWM's CEM: 30 on PushT, 10 elsewhere
     },
     'cube': {
         'env_name': 'swm/OGBCube-v0',
@@ -55,6 +57,8 @@ TASKS = {
         'extras': ('observation', 'qpos'),
         'callables': CUBE_CALLABLES,
         'displace': None,
+        'probe': 'observation',  # diagnose's state probe
+        'cem_iters': 10,  # LeWM's CEM: 30 on PushT, 10 elsewhere
     },
     'cube-double': {
         'env_name': 'swm/OGBCube-v0',
@@ -68,6 +72,8 @@ TASKS = {
         'extras': ('observation', 'qpos'),
         'callables': CUBE_CALLABLES,
         'displace': None,
+        'probe': 'observation',  # diagnose's state probe
+        'cem_iters': 10,  # LeWM's CEM: 30 on PushT, 10 elsewhere
     },
     'tworoom': {
         'env_name': 'swm/TwoRoom-v1',
@@ -79,5 +85,7 @@ TASKS = {
         'extras': ('proprio', 'pos_agent'),
         'callables': TWOROOM_CALLABLES,
         'displace': None,
+        'probe': 'pos_agent',  # diagnose's state probe
+        'cem_iters': 10,  # LeWM's CEM: 30 on PushT, 10 elsewhere
     },
 }

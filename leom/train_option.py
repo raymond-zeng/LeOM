@@ -34,10 +34,11 @@ from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import load_lewm
 from leom.metrics import anchor_candidates, per_anchor_spearman, reliability
 from leom.planner import CommandPlanner, HierAgent, PlannerConfig, imagined_episodes
-from leom.stage2 import dH_step, evaluate_option_model, label_mask, option_step
+from leom.stage2 import (ImaginedTrajPool, dH_step, evaluate_option_model, label_mask,
+                         option_step, subgoal_adapt_step)
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
-from leom.train_subgoal import load_subgoal
+from leom.train_subgoal import load_subgoal, subgoal_checkpoint
 
 
 def build_controller(args, ll, heads, buf):
@@ -116,6 +117,20 @@ def main():
                                       'with it (search=learned), as evaluate --search learned does')
     ap.add_argument('--mix-bank', type=float, default=0.0,
                     help='fraction of coverage planner sequences sampled from support bank')
+    ap.add_argument('--flow-steps', type=int, default=0,
+                    help='override FlowMatchingSubgoalHead Euler steps during coverage (0: model default)')
+    ap.add_argument('--flow-temp', type=float, default=0.0,
+                    help='override FlowMatchingSubgoalHead sampling temp during coverage (0: model default)')
+    ap.add_argument('--adapt-subgoal', action='store_true',
+                    help='co-adapt the subgoal proposer in imagination to the current controller pi')
+    ap.add_argument('--subgoal-out', help='where to save the adapted subgoal checkpoint (default: <out>.subgoal.pt)')
+    ap.add_argument('--subgoal-steps-per-round', type=int, default=1000)
+    ap.add_argument('--subgoal-lr', type=float, default=1e-4)
+    ap.add_argument('--subgoal-off-frac', type=float, default=0.4)
+    ap.add_argument('--subgoal-traj-frac', type=float, default=0.3)
+    ap.add_argument('--subgoal-p-gamma', type=float, default=2.0)
+    ap.add_argument('--subgoal-awr-beta', type=float, default=2.0)
+    ap.add_argument('--subgoal-goal-max', type=int, default=40)
     # models
     ap.add_argument('--n-modes', type=int, default=1)
     ap.add_argument('--hidden', type=int, default=1024)
@@ -152,10 +167,20 @@ def main():
         om.load_state_dict(ck['option_model'])
         dH.load_state_dict(ck['dH'])
     reg = LossRegistry().add('option', 1.0, False).add('dH', 1.0, False).check_cap()
-    opt = torch.optim.AdamW(list(om.parameters()) + list(dH.parameters()), lr=args.lr, weight_decay=1e-4)
+    opt_om = torch.optim.AdamW(om.parameters(), lr=args.lr, weight_decay=1e-4)
+    opt_dH = torch.optim.AdamW(dH.parameters(), lr=args.lr, weight_decay=1e-4)
     dual = QRLDual().to(dev)
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
     margin = args.qrl_margin
+
+    if args.adapt_subgoal and not args.subgoal:
+        raise SystemExit('--adapt-subgoal needs --subgoal (train a base proposer with leom.train_subgoal)')
+    proposer = load_subgoal(args.subgoal, dev, trainable=args.adapt_subgoal) if args.subgoal else None
+    opt_subgoal = (
+        torch.optim.AdamW(proposer.parameters(), lr=args.subgoal_lr, weight_decay=1e-4)
+        if args.adapt_subgoal else None
+    )
+    traj_pool = ImaginedTrajPool() if args.adapt_subgoal else None
 
     proposal = CommandProposal(buf, T)
     pairs = PairPool()
@@ -187,13 +212,22 @@ def main():
 
     out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
     out.parent.mkdir(parents=True, exist_ok=True)
+    subgoal_out = (
+        Path(args.subgoal_out if args.subgoal_out.endswith('.pt') else f'{args.subgoal_out}.pt')
+        if args.subgoal_out else out.with_name(f'{out.stem}.subgoal.pt')
+    )
     state_path = out.with_name(f'{out.stem}.state.pt')
-    parts = {'option_model': om, 'dH': dH, 'opt': opt, 'dual': dual, 'dual_opt': dual_opt}
+    parts = {'option_model': om, 'dH': dH, 'opt_om': opt_om, 'opt_dH': opt_dH,
+             'dual': dual, 'dual_opt': dual_opt}
+    if args.adapt_subgoal:
+        parts['proposer'] = proposer
+        parts['opt_subgoal'] = opt_subgoal
     pools, chained_pools, step, u_max, start = [], [], 0, float('inf'), 1
     if state_path.exists():  # rerun after a timed-out job: continue after the last round
         st = torch.load(state_path, map_location=dev, weights_only=True)
         for k, m in parts.items():
-            m.load_state_dict(st[k])
+            if k in st:
+                m.load_state_dict(st[k])
         gen.set_state(st['gen'])
         step, u_max, start = st['step'], st['u_max'], st['round'] + 1
         if start > args.rounds:
@@ -208,8 +242,8 @@ def main():
 
     pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096,
                          search='learned' if args.subgoal else 'unconstrained',
-                         mix_bank=args.mix_bank)
-    proposer = load_subgoal(args.subgoal, dev) if args.subgoal else None
+                         mix_bank=args.mix_bank,
+                         flow_steps=args.flow_steps, flow_temp=args.flow_temp)
     for rnd in range(start, args.rounds + 1):
         new = generate_hops(ll, pi, buf, proposal, args.pool, T, eps, unc, gen=gen,
                             pairs=pairs, pair_frac=args.pair_frac)
@@ -233,19 +267,39 @@ def main():
         for _ in range(args.steps_per_round):
             step += 1
             idx = torch.randint(len(hops), (args.batch,), generator=gen).to(dev)
-            st = option_step(om, opt, hops, idx, keep, args.w_tau)
+            st = option_step(om, opt_om, hops, idx, keep, args.w_tau)
             ch_idx = None
             if chained_hops is not None and len(chained_hops) > 0:
                 ch_idx = torch.randint(len(chained_hops), (min(args.batch, len(chained_hops)),), generator=gen).to(dev)
-            st.update(dH_step(dH, dual, opt, dual_opt, hops, idx, buf, T, args.fail_penalty,
-                              gen, margin=margin, chained=chained_hops, chained_idx=ch_idx))
+            st.update(dH_step(dH, dual, opt_dH, dual_opt, hops, idx, buf, T, args.fail_penalty,
+                              gen, margin=margin, chained=chained_hops, chained_idx=ch_idx,
+                              keep=keep))
         # coverage: run the hierarchy inside the frozen model, harvest where it searched
         om.eval()
         dH.eval()
-        planner = CommandPlanner(om, make_cost(args.plan_cost, {**heads, 'dH': dH}), buf.z, pcfg,
-                                 proposer=proposer)
-        agent = HierAgent(ll, pi, om, planner, proposal=proposal, pairs=pairs)
-        im = imagined_episodes(ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen)
+        if proposer is not None:
+            proposer.eval()
+        plan_cost_fn = make_cost(args.plan_cost, {**heads, 'dH': dH})
+        planner = CommandPlanner(om, plan_cost_fn, buf.z, pcfg, proposer=proposer)
+        agent = HierAgent(ll, pi, om, planner, uncertainty=unc, proposal=proposal, pairs=pairs)
+        if args.adapt_subgoal:
+            im, traj_z, traj_u = imagined_episodes(
+                ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen, return_traj=True
+            )
+            traj_pool.add(traj_z, traj_u)
+            sg_st = {}
+            for _ in range(args.subgoal_steps_per_round):
+                sg_st = subgoal_adapt_step(
+                    proposer, opt_subgoal, om, plan_cost_fn, hops, keep, buf,
+                    batch=min(args.batch, 512), goal_max=args.subgoal_goal_max,
+                    traj_pool=traj_pool, u_max=u_max,
+                    off_frac=args.subgoal_off_frac, traj_frac=args.subgoal_traj_frac,
+                    p_gamma=args.subgoal_p_gamma, awr_beta=args.subgoal_awr_beta, gen=gen,
+                )
+            proposer.eval()
+            st.update(sg_st)
+        else:
+            im = imagined_episodes(ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen)
         evaluate(step, rnd, {
             **st, 'pool_success': new.success.float().mean().item(),
             'masked_frac': 1 - keep.float().mean().item(), 'pairs': len(pairs),
@@ -259,6 +313,10 @@ def main():
         }
         save_atomic(ck, out)  # latest, read by evaluate
         save_atomic(ck, out.with_name(f'{out.stem}.round{rnd}.pt'))  # kept
+        if args.adapt_subgoal:
+            sg_ck = subgoal_checkpoint(proposer, args)
+            save_atomic(sg_ck, subgoal_out)
+            save_atomic(sg_ck, subgoal_out.with_name(f'{subgoal_out.stem}.round{rnd}.pt'))
         save_atomic({'z': pairs.z, 'a': pairs.a, 'c': pairs.c}, out.with_suffix('.pairs.pt'))
         save_atomic({'step': step, 'round': rnd, 'u_max': u_max, 'gen': gen.get_state(),
                      **{k: m.state_dict() for k, m in parts.items()}}, state_path)

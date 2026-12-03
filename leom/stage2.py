@@ -1,4 +1,4 @@
-"""Stage 2 fitting: option model and d_H on imagined hops.
+"""Stage 2 fitting: option model, d_H, and optional subgoal adaptation on imagined hops.
 
 Supervised learning on imagined labels; only d_H uses dynamic programming
 (through the quasimetric's triangle inequality). No gradient reaches the
@@ -9,9 +9,11 @@ registered with reaches_encoder=False.
 import torch
 
 from leom.distance import hop_qrl_step
+from leom.heads import FlowMatchingSubgoalHead
 from leom.hops import Hops
 from leom.losses import option_loss
 from leom.metrics import reliability
+from leom.train_subgoal import sample as sample_subgoal_batch
 
 
 def label_mask(hops: Hops, u_max: float | None) -> torch.Tensor:
@@ -33,9 +35,13 @@ def option_step(om, opt, hops: Hops, idx, keep, w_tau=0.1):
 
 def dH_step(head, dual, opt, dual_opt, hops: Hops, idx, buffer, T_max,
             fail_penalty=5.0, gen=None, chained: Hops | None = None,
-            chained_idx=None, **qrl_kw):
+            chained_idx=None, keep: torch.Tensor | None = None, **qrl_kw):
     # T_max and fail_penalty are unused since d_H prices a hop at its own tau;
     # kept so callers need not change.
+    if keep is not None:
+        valid = idx[keep[idx]]
+        if len(valid) > 0:
+            idx = valid
     c_sub = None
     if chained is not None and chained_idx is not None:
         c_sub = chained.index(chained_idx)
@@ -47,6 +53,154 @@ def dH_step(head, dual, opt, dual_opt, hops: Hops, idx, buffer, T_max,
     opt.step()
     dual_opt.step()
     return {f'dH_{k}': v for k, v in stats.items()}
+
+
+class ImaginedTrajPool:
+    """Ring buffer of imagined trajectories (N, T+1, D) executed by the current
+    controller inside the frozen world model, for hindsight subgoal adaptation."""
+
+    def __init__(self, capacity: int = 4096):
+        self.capacity = capacity
+        self.z: torch.Tensor | None = None
+        self.unc: torch.Tensor | None = None
+
+    def __len__(self):
+        return 0 if self.z is None else len(self.z)
+
+    def add(self, traj_z: torch.Tensor, traj_unc: torch.Tensor | None = None):
+        if self.z is None:
+            self.z = traj_z[-self.capacity:].detach()
+            self.unc = None if traj_unc is None else traj_unc[-self.capacity:].detach()
+        else:
+            self.z = torch.cat([self.z, traj_z.detach()])[-self.capacity:]
+            if traj_unc is not None and self.unc is not None:
+                self.unc = torch.cat([self.unc, traj_unc.detach()])[-self.capacity:]
+
+    @torch.no_grad()
+    def sample_hindsight(self, B: int, k_max: int, goal_max: int = 30,
+                         u_max: float = float('inf'), gap: float = 0.0, gen=None):
+        """Sample controller-feasible hindsight triples (z, g, k, target, weight)
+        from stored imagined rollouts."""
+        assert self.z is not None and len(self.z) > 0
+        dev = self.z.device
+        N, L, _ = self.z.shape  # L = T + 1
+        T = L - 1
+        g_dev = gen.device if gen is not None else dev
+        ep = torch.randint(N, (B,), generator=gen, device=g_dev).to(dev)
+        i = torch.randint(0, T, (B,), generator=gen, device=g_dev).to(dev)
+        max_span = torch.clamp(T - i, max=goal_max)
+        u = torch.rand(B, generator=gen, device=g_dev).to(dev)
+        span = 1 + (u * max_span.float()).long().clamp(max=max_span - 1)
+        j = (i + span).clamp(max=T)
+        k = torch.randint(1, k_max + 1, (B,), generator=gen, device=g_dev).to(dev)
+        t = torch.minimum(i + k, j)
+
+        z = self.z[ep, i]
+        g = self.z[ep, j]
+        target = self.z[ep, t]
+        w = torch.ones(B, device=dev)
+        if gap > 0.0:
+            moved = (target - z).norm(dim=-1) >= 0.25 * gap
+            w = w * moved.float()
+        if self.unc is not None and u_max < float('inf'):
+            # cumulative step uncertainty along [i, j)
+            cs = torch.cat([torch.zeros(N, 1, device=dev), self.unc.cumsum(1)], 1)
+            seg_u = cs[ep, j] - cs[ep, i]
+            budget = u_max * (span.float() / max(1.0, float(k_max))).clamp(min=1.0)
+            w = w * (seg_u <= budget).float()
+        return z, g, k, target, w
+
+
+def subgoal_adapt_step(proposer, opt, om, cost_fn, hops: Hops, keep: torch.Tensor,
+                       buf, batch: int = 512, goal_max: int = 40,
+                       traj_pool: ImaginedTrajPool | None = None,
+                       u_max: float = float('inf'),
+                       off_frac: float = 0.4, traj_frac: float = 0.3,
+                       p_gamma: float = 2.0, awr_beta: float = 2.0,
+                       awr_w_tau: float = 0.5, awr_max: float = 10.0, gen=None):
+    """Adapt the subgoal proposer in imagination to the current controller pi.
+
+    Mixes up to three controller-aligned sources:
+      1. Offline dataset triples weighted by p_om(z, target)^p_gamma (prunes
+         demonstrator subgoals the current controller cannot execute).
+      2. Hindsight triples from ImaginedTrajPool (guaranteed feasible under pi).
+      3. Successful reliable imagined hops weighted by controller-time progress
+         advantage exp((cost(z0, g) - cost(landing, g) - awr_w_tau * tau) / beta).
+    """
+    dev = buf.device
+    k_max = proposer.k_max
+    gap = float(proposer.gap.item()) if hasattr(proposer, 'gap') else 0.0
+    zs, gs, ks, tgts, ws = [], [], [], [], []
+    stats = {}
+
+    has_traj = traj_pool is not None and len(traj_pool) > 0
+    n_off = int(round(batch * off_frac))
+    n_traj = int(round(batch * traj_frac)) if has_traj else 0
+    n_hop = max(0, batch - n_off - n_traj)
+
+    # 1. Option-filtered offline anchor
+    if n_off > 0:
+        zo, go, ko, to, _ = sample_subgoal_batch(buf, n_off, k_max, goal_max, gen)
+        with torch.no_grad():
+            p_ok = torch.sigmoid(om(zo, to)['p_logit'])
+            wo = p_ok.pow(p_gamma)
+        zs.append(zo); gs.append(go); ks.append(ko); tgts.append(to); ws.append(wo)
+        stats['sg_off_p'] = p_ok.mean().item()
+
+    # 2. Hindsight imagined trajectories
+    if n_traj > 0:
+        zt, gt, kt, tt, wt = traj_pool.sample_hindsight(n_traj, k_max, goal_max, u_max, gap, gen)
+        if wt.sum() > 0:
+            zs.append(zt); gs.append(gt); ks.append(kt); tgts.append(tt); ws.append(wt)
+            stats['sg_traj_keep'] = (wt > 0).float().mean().item()
+
+    # 3. Advantage-weighted successful imagined hops (distills progress landings)
+    if n_hop > 0:
+        ok_idx = torch.nonzero(keep & hops.success).squeeze(-1)
+        if len(ok_idx) > 0:
+            g_dev = gen.device if gen is not None else dev
+            pick = ok_idx[torch.randint(len(ok_idx), (n_hop,), generator=gen, device=g_dev).to(dev)]
+            zh = hops.z0[pick]
+            lh = hops.landing[pick]
+            tauh = hops.tau[pick]
+            # sample goals from buffer (mix random and near-landing progress queries)
+            gh = buf.z[buf.random_rows(n_hop, gen)]
+            with torch.no_grad():
+                adv = cost_fn(zh, gh) - cost_fn(lh, gh) - awr_w_tau * tauh
+                # keep only positive-progress hops, clipped exponential weights
+                wh = torch.where(
+                    adv > 0.0,
+                    torch.exp((adv / max(awr_beta, 1e-4)).clamp(max=10.0)).clamp(max=awr_max),
+                    torch.zeros_like(adv),
+                )
+            if wh.sum() > 0:
+                kh = tauh.round().long().clamp(1, k_max)
+                zs.append(zh); gs.append(gh); ks.append(kh); tgts.append(lh); ws.append(wh)
+                stats['sg_hop_pos'] = (adv > 0).float().mean().item()
+
+    if not zs:
+        return stats
+    z = torch.cat(zs)
+    g = torch.cat(gs)
+    k = torch.cat(ks)
+    target = torch.cat(tgts)
+    w = torch.cat(ws)
+    if w.sum() <= 1e-8:
+        return stats
+
+    proposer.train()
+    if isinstance(proposer, FlowMatchingSubgoalHead):
+        loss = proposer.loss(z, g, k, target, weights=w, gen=gen)
+    else:
+        pred = proposer(z, g, k)
+        per = (pred - target).pow(2).mean(dim=-1)
+        loss = (w * per).sum() / w.sum().clamp(min=1e-8)
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(proposer.parameters(), 1.0)
+    opt.step()
+    stats['sg_loss'] = loss.item()
+    return stats
 
 
 @torch.no_grad()

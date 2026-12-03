@@ -5,6 +5,8 @@ Everything here reads latents z (B, D) and action blocks a (B, A) produced by
 explicitly routes a loss there (see `losses.LossRegistry`).
 """
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -160,6 +162,152 @@ class SubgoalHead(nn.Module):
         frac = (k * self.gap / gz.norm(dim=-1).clamp(min=1e-6)).clamp(max=1.0)[:, None]
         kk = F.one_hot(k - 1, self.k_max).to(z.dtype)
         return z + frac * gz + self.net(torch.cat([z, g, gz, kk], -1))
+
+
+class _SinusoidalTimeEmbedding(nn.Module):
+    def __init__(self, dim: int = 64):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        half = self.dim // 2
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(half, device=t.device, dtype=t.dtype) / max(half - 1, 1)
+        )
+        args = t * freqs[None, :] * (2.0 * math.pi)
+        return torch.cat([args.sin(), args.cos()], dim=-1)
+
+
+class _AdaResBlock(nn.Module):
+    """Pre-norm residual MLP block with FiLM / AdaLN time modulation."""
+
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(hidden)
+        self.mod = nn.Linear(hidden, 2 * hidden)
+        self.fc1 = nn.Linear(hidden, hidden)
+        self.fc2 = nn.Linear(hidden, hidden)
+        nn.init.zeros_(self.mod.weight)
+        nn.init.zeros_(self.mod.bias)
+
+    def forward(self, h: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        scale, shift = self.mod(t_emb).chunk(2, dim=-1)
+        x = self.norm(h) * (1.0 + scale) + shift
+        return h + self.fc2(F.gelu(self.fc1(x)))
+
+
+class FlowMatchingSubgoalHead(nn.Module):
+    """Conditional Flow Matching (OT-CFM) subgoal proposer p(c | z, g, k).
+
+    Transports Gaussian noise r_0 ~ N(0, I) to the standardised residual
+    r_1 = (c - anchor(z, g, k)) / scale, producing sharp, multimodal,
+    on-manifold subgoal proposals with no test-time latent bank or snapping.
+    Supports weighted CFM loss for option-aligned adaptation in imagination.
+    """
+
+    def __init__(self, latent_dim: int, k_max: int = 8, hidden: int = 1024, depth: int = 3,
+                 gap: float = 1.0, scale: torch.Tensor | float = 1.0,
+                 n_steps: int = 8, temp: float = 1.0, time_dim: int = 64):
+        super().__init__()
+        self.latent_dim = latent_dim
+        self.k_max = k_max
+        self.hidden = hidden
+        self.depth = depth
+        self.n_steps = n_steps
+        self.temp = temp
+        self.time_dim = time_dim
+        self.register_buffer('gap', torch.tensor(float(gap)))
+        sc = torch.as_tensor(scale, dtype=torch.float32)
+        if sc.ndim == 0:
+            sc = sc.expand(latent_dim).clone()
+        self.register_buffer('scale', sc.clamp(min=1e-3))
+
+        self.cond_enc = nn.Sequential(
+            nn.Linear(3 * latent_dim + k_max, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+        )
+        self.x_proj = nn.Linear(latent_dim, hidden)
+        self.time_emb = nn.Sequential(
+            _SinusoidalTimeEmbedding(time_dim),
+            nn.Linear(time_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+        )
+        self.blocks = nn.ModuleList(_AdaResBlock(hidden) for _ in range(depth))
+        self.out_norm = nn.LayerNorm(hidden)
+        self.out_proj = nn.Linear(hidden, latent_dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def anchor(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        gz = g - z
+        frac = (k * self.gap / gz.norm(dim=-1).clamp(min=1e-6)).clamp(max=1.0)[:, None]
+        return z + frac * gz
+
+    def _encode_cond(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        gz = g - z
+        kk = F.one_hot(k - 1, self.k_max).to(z.dtype)
+        return self.cond_enc(torch.cat([z, g, gz, kk], -1))
+
+    def velocity(self, r_t: torch.Tensor, t: torch.Tensor, h_cond: torch.Tensor) -> torch.Tensor:
+        t_emb = self.time_emb(t)
+        h = h_cond + self.x_proj(r_t)
+        for blk in self.blocks:
+            h = blk(h, t_emb)
+        return self.out_proj(self.out_norm(h))
+
+    def loss(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor, target: torch.Tensor,
+             weights: torch.Tensor | None = None, gen=None) -> torch.Tensor:
+        """Optimal-transport conditional flow matching loss, with optional
+        per-sample weights for advantage-weighted / option-aligned updates."""
+        B = z.size(0)
+        anc = self.anchor(z, g, k)
+        r1 = (target - anc) / self.scale
+        if gen is not None:
+            r0 = torch.randn(r1.shape, generator=gen, device=gen.device, dtype=r1.dtype).to(r1.device)
+            t = torch.rand((B, 1), generator=gen, device=gen.device, dtype=r1.dtype).to(r1.device)
+        else:
+            r0 = torch.randn_like(r1)
+            t = torch.rand((B, 1), device=r1.device, dtype=r1.dtype)
+        rt = (1.0 - t) * r0 + t * r1
+        u = r1 - r0
+        h_cond = self._encode_cond(z, g, k)
+        v = self.velocity(rt, t, h_cond)
+        per_sample = (v - u).pow(2).mean(dim=-1)
+        if weights is not None:
+            w = weights.to(per_sample.dtype).clamp(min=0.0)
+            return (w * per_sample).sum() / w.sum().clamp(min=1e-8)
+        return per_sample.mean()
+
+    def sample(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor,
+               steps: int | None = None, temp: float | None = None,
+               gen=None, chunk: int = 32768) -> torch.Tensor:
+        steps = self.n_steps if steps is None else steps
+        temp = self.temp if temp is None else temp
+        if len(z) > chunk:
+            return torch.cat([
+                self.sample(z[i:i + chunk], g[i:i + chunk], k[i:i + chunk],
+                            steps=steps, temp=temp, gen=gen, chunk=chunk)
+                for i in range(0, len(z), chunk)
+            ])
+        B = z.size(0)
+        anc = self.anchor(z, g, k)
+        h_cond = self._encode_cond(z, g, k)
+        if gen is not None:
+            r = torch.randn((B, self.latent_dim), generator=gen, device=gen.device, dtype=z.dtype).to(z.device)
+        else:
+            r = torch.randn((B, self.latent_dim), device=z.device, dtype=z.dtype)
+        r = r * temp
+        dt = 1.0 / max(1, steps)
+        for i in range(steps):
+            t = torch.full((B, 1), i * dt, device=z.device, dtype=z.dtype)
+            r = r + dt * self.velocity(r, t, h_cond)
+        return anc + r * self.scale
+
+    def forward(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor,
+                steps: int | None = None, temp: float | None = None) -> torch.Tensor:
+        return self.sample(z, g, k, steps=steps, temp=temp)
 
 
 class DynamicsEnsemble(nn.Module):

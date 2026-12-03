@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import torch
 
+from leom.heads import FlowMatchingSubgoalHead
 from leom.hops import Hops, imagine
 
 
@@ -45,6 +46,8 @@ class PlannerConfig:
     search: str = 'unconstrained'
     snap: int = 0  # 'learned': snap proposals to one of their n nearest bank latents (0: raw, no bank)
     mix_bank: float = 0.0  # 'learned': fraction of candidate sequences sampled from _support bank
+    flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
+    flow_temp: float = 0.0  # override FlowMatchingSubgoalHead sampling temp (0: model default)
     p_direct: float = 0.8  # direct-goal gate: command goal directly when om gives p >= p_direct (0: off)
     # execute the plan's hops in order up to its best prefix, replanning only after a
     # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
@@ -252,7 +255,14 @@ class CommandPlanner:
             is_prop = ~is_mix
             if is_prop.any():
                 k = torch.randint(1, self.proposer.k_max + 1, (int(is_prop.sum()),), device=z.device)
-                cp = self.proposer(cur_z[is_prop], cur_g[is_prop], k)
+                if isinstance(self.proposer, FlowMatchingSubgoalHead):
+                    cp = self.proposer.sample(
+                        cur_z[is_prop], cur_g[is_prop], k,
+                        steps=c.flow_steps or None,
+                        temp=c.flow_temp or None,
+                    )
+                else:
+                    cp = self.proposer(cur_z[is_prop], cur_g[is_prop], k)
                 if c.snap > 0:
                     cp = snap_to(cp, nodes, c.snap)
                 out[is_prop] = cp
@@ -658,11 +668,13 @@ class ProposerAgent:
 
 
 @torch.no_grad()
-def imagined_episodes(lowlevel, agent, buffer, n, steps, gen=None, goal_k=(10, 40)):
+def imagined_episodes(lowlevel, agent, buffer, n, steps, gen=None, goal_k=(10, 40),
+                      return_traj: bool = False):
     """Run `agent` inside the frozen model from dataset windows toward
     dataset goals (a later frame of the same episode or a random frame), with
     no environment. The agent's PairPool / CommandProposal hooks record where
-    its search went; returns the fraction that got within eps of the goal."""
+    its search went; returns the fraction that got within eps of the goal
+    (or `(success_rate, traj_z, traj_unc)` when `return_traj=True`)."""
     rows = buffer.sample_rows(n, buffer.history, buffer.history - 1, gen)
     window, start = buffer.window(rows)
     k = torch.randint(goal_k[0], goal_k[1] + 1, (n,), generator=gen).to(rows.device)
@@ -672,7 +684,19 @@ def imagined_episodes(lowlevel, agent, buffer, n, steps, gen=None, goal_k=(10, 4
     goal = buffer.z[g_rows]
     agent.reset(n, rows.device)
     done = torch.zeros(n, dtype=torch.bool, device=rows.device)
+    traj_z = [window.last.clone()] if return_traj else None
+    traj_u = [] if return_traj else None
+    unc_fn = getattr(agent, 'uncertainty', None)
     for _ in range(steps):
-        window = lowlevel.step(window, agent.act(window, goal))
+        a = agent.act(window, goal)
+        if return_traj:
+            u = unc_fn(window.last, a) if unc_fn is not None else torch.zeros(n, device=rows.device)
+            traj_u.append(u)
+        window = lowlevel.step(window, a)
+        if return_traj:
+            traj_z.append(window.last.clone())
         done |= (window.last - goal).norm(dim=-1) < agent.cfg.eps
-    return done.float().mean().item()
+    rate = done.float().mean().item()
+    if return_traj:
+        return rate, torch.stack(traj_z, 1), torch.stack(traj_u, 1)
+    return rate

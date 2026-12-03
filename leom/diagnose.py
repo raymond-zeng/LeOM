@@ -47,7 +47,7 @@ def main():
     ap.add_argument('--task', default='pusht', choices=sorted(TASKS))
     ap.add_argument('--latents', required=True)
     ap.add_argument('--lewm', help='omit to skip rollout error')
-    ap.add_argument('--probe-key', default='state')
+    ap.add_argument('--probe-key', help="extras column the state probe reads (default: the task's)")
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
     ap.add_argument('--tag', default='')
@@ -57,7 +57,7 @@ def main():
     train = LatentBuffer.load(args.latents, dev, 'train', seed=args.seed)
     val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
     ll = load_lewm(args.lewm, TASKS[args.task]['frameskip'], dev) if args.lewm else None
-    out = diagnose(ll, train, val, args.probe_key, gen)
+    out = diagnose(ll, train, val, args.probe_key or TASKS[args.task]['probe'], gen)
     print(fmt(out))
     row = CSVLog(results_dir(args.task) / 'diagnose.csv').write(
         latents=args.latents, lewm=args.lewm, tag=args.tag, **out)

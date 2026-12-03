@@ -48,8 +48,8 @@ runs the tests. Run it where there is internet; downloads resume if interrupted.
 
 ## Pipeline: plan phase → command
 
-`run_cluster.sh` runs these in order (`TASK=pusht ./run_cluster.sh encode heads option eval`).
-`LEWM=scratch ./run_cluster.sh` (stages `lewm encode heads option eval`) first trains a LeWM from
+`run_cluster.sh` runs these in order (`TASK=pusht ./run_cluster.sh encode heads subgoal option eval`).
+`LEWM=scratch ./run_cluster.sh` (stages `lewm encode heads subgoal option eval`) first trains a LeWM from
 random init with LeWM's own recipe (10 epochs as in the LeWM paper, about 5 h on PushT;
 `EPOCHS` overrides) and runs everything
 on it, with its own `latents/`, `runs/` and `results/scratch/`. `LEWM=<run dir>` does the same for

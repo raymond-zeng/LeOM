@@ -190,6 +190,10 @@ def main():
                     help='learned: snap proposals to one of their n nearest bank latents (0: raw, no bank)')
     ap.add_argument('--mix-bank', type=float, default=PlannerConfig.mix_bank,
                     help='learned: fraction of candidate sequences sampled from support bank (0: proposer only)')
+    ap.add_argument('--flow-steps', type=int, default=0,
+                    help='override FlowMatchingSubgoalHead Euler steps (0: model default)')
+    ap.add_argument('--flow-temp', type=float, default=0.0,
+                    help='override FlowMatchingSubgoalHead sampling temp (0: model default)')
     ap.add_argument('--p-direct', type=float, default=PlannerConfig.p_direct,
                     help='direct-goal gate: command goal directly when om gives p >= p_direct (0: off)')
     ap.add_argument('--min-hop-dist', type=float, default=PlannerConfig.min_hop_dist,
@@ -211,7 +215,7 @@ def main():
     ap.add_argument('--no-fallback', action='store_true', help='pi only, no tier-3 search')
     ap.add_argument('--cem-horizon', type=int, default=5)
     ap.add_argument('--cem-samples', type=int, default=300)
-    ap.add_argument('--cem-iters', type=int, default=30)
+    ap.add_argument('--cem-iters', type=int, help="default: the task's (LeWM: 30 on PushT, 10 elsewhere)")
     ap.add_argument('--weak-cap', type=float, default=None, help='controller swap: weakened pi')
     ap.add_argument('--weak-disable', default='')
     ap.add_argument('--weak-aniso-dim', type=int, default=None, help='anisotropic controller swap: action dim to throttle')
@@ -268,7 +272,8 @@ def main():
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
-                            mix_bank=args.mix_bank, p_direct=args.p_direct, min_hop_dist=args.min_hop_dist,
+                            mix_bank=args.mix_bank, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
+                            p_direct=args.p_direct, min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             hop_timeout=args.hop_timeout,
@@ -304,6 +309,10 @@ def main():
         if not args.subgoal:
             raise SystemExit('--method proposer needs --subgoal (train it with leom.train_subgoal)')
         proposer = load_subgoal(args.subgoal, dev)
+        if args.flow_steps and hasattr(proposer, 'n_steps'):
+            proposer.n_steps = args.flow_steps
+        if args.flow_temp and hasattr(proposer, 'temp'):
+            proposer.temp = args.flow_temp
         agent = ProposerAgent(pi, proposer, T_max=ocfg['T_max'] if ocfg else 8,
                               eps=eps, snap=args.snap, buffer=buf if args.snap > 0 else None)
     elif args.method == 'pi':
@@ -312,7 +321,7 @@ def main():
         term = cost
         agent = FlatAgent(ModelCEMController(
             ll, horizon=args.cem_horizon, samples=args.cem_samples, elites=30,
-            iters=args.cem_iters, cost=lambda z, c: term(z, c)))
+            iters=args.cem_iters or task['cem_iters'], cost=lambda z, c: term(z, c)))
     elif args.method == 'oracle':
         agent = OracleAgent(pi, args.spacing, eps, args.margin)
         reset_kw = {'oracle': oracle_latents(ll, dataset, episodes, starts, args.goal_offset)}
@@ -345,7 +354,8 @@ def main():
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
             'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist, 'p_direct': args.p_direct,
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
-            'subgoal': args.subgoal or '', 'snap': args.snap, 'mix_bank': args.mix_bank}
+            'subgoal': args.subgoal or '', 'snap': args.snap, 'mix_bank': args.mix_bank,
+            'flow_steps': args.flow_steps, 'flow_temp': args.flow_temp}
            if args.method == 'hier' else {}),
         'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,

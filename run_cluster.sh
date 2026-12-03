@@ -38,6 +38,10 @@ RUNS=runs/$NAME
 HEADS=$RUNS/heads_s$SEED.pt
 OPT=$RUNS/option_s$SEED.pt
 SUB=$RUNS/subgoal_s$SEED.pt
+# the hierarchy plans over commands from the learned proposer (PushT, 3 seeds: +8 / +21 points
+# over pi at offsets 100 / 150, within 2 of the oracle); unconstrained search is kept as a row
+LEARNED="--search learned --subgoal $SUB"
+need_subgoal() { [ -f $SUB ] || { echo "stage $1 needs $SUB: run the subgoal stage first"; exit 1; }; }
 DEFAULT="encode heads subgoal option eval"
 [ "$LEWM" = scratch ] && DEFAULT="lewm $DEFAULT"  # trains it, or skips once trained
 STAGES=${*:-$DEFAULT}
@@ -72,6 +76,7 @@ option)  # Phase 2 critical path: option model + d_H in imagination
   ;;
 
 eval)  # Phase 0 ceiling, Phase 1 flat arms, Phase 3 ours, at long offsets
+  need_subgoal eval
   for off in 50 100 150; do
     B=$((2 * off))
     COMMON="--task $TASK $L --latents $LAT --heads $HEADS --goal-offset $off --budget $B --num-eval 100 --seed $SEED"
@@ -79,9 +84,9 @@ eval)  # Phase 0 ceiling, Phase 1 flat arms, Phase 3 ours, at long offsets
     $RUN leom.evaluate $COMMON --method cem --cost l2 --tag off${off}_l2
     $RUN leom.evaluate $COMMON --method cem --cost qrl --tag off${off}_qrl
     for k in 1 2 3 5; do $RUN leom.evaluate $COMMON --method oracle --spacing $k --tag off${off}_k$k; done
-    $RUN leom.evaluate $COMMON --method hier --option $OPT --tag off$off --save-hops $RUNS/hops_off${off}_s$SEED.pt
-    [ -f $SUB ] && $RUN leom.evaluate $COMMON --method hier --option $OPT --search learned --subgoal $SUB \
-      --tag off${off}_learned
+    $RUN leom.evaluate $COMMON --method hier --option $OPT $LEARNED --tag off$off \
+      --save-hops $RUNS/hops_off${off}_s$SEED.pt
+    $RUN leom.evaluate $COMMON --method hier --option $OPT --tag off${off}_unconstrained
   done
   # option-model calibration against simulator resets, by hop length
   for k in 1 2 4 8; do
@@ -91,8 +96,10 @@ eval)  # Phase 0 ceiling, Phase 1 flat arms, Phase 3 ours, at long offsets
   ;;
 
 ablate)  # Phase 2 gate + Phase 3 ablations at offset 100 (one factor at a time)
-  COMMON="--task $TASK $L --latents $LAT --heads $HEADS --option $OPT --goal-offset 100 --budget 200 --num-eval 100 --seed $SEED --method hier"
-  # Phase 2 gate: unconstrained command search vs search restricted to dataset continuations
+  need_subgoal ablate
+  COMMON="--task $TASK $L --latents $LAT --heads $HEADS --option $OPT --goal-offset 100 --budget 200 --num-eval 100 --seed $SEED --method hier $LEARNED"
+  # Phase 2 gate: the command search (later --search wins) unconstrained vs restricted to dataset continuations
+  $RUN leom.evaluate $COMMON --search unconstrained --tag gate_unconstrained
   $RUN leom.evaluate $COMMON --search restricted --tag gate_restricted
   $RUN leom.evaluate $COMMON --score commanded --tag abl_commanded
   for c in l2 dH qrl ngc; do $RUN leom.evaluate $COMMON --cost $c --tag abl_cost_$c; done  # default: hilbert
@@ -101,24 +108,26 @@ ablate)  # Phase 2 gate + Phase 3 ablations at offset 100 (one factor at a time)
   $RUN leom.evaluate $COMMON --online-finetune 20 --tag abl_realhop_ft
   $RUN leom.evaluate $COMMON --action-noise 0.5 --tag pert_noise
   [ "$TASK" = pusht ] && $RUN leom.evaluate $COMMON --displace 40:30 --tag pert_displace
-  for f in 0.01 0.03 0.1; do  # data fraction sweep: retrain heads + option on the subset
+  for f in 0.01 0.03 0.1; do  # data fraction sweep: retrain heads, proposer and option on the subset
     $RUN leom.train_heads --task $TASK $L --latents $LAT --out $RUNS/heads_f${f}_s$SEED.pt --frac $f --seed $SEED
+    $RUN leom.train_subgoal --task $TASK --latents $LAT --out $RUNS/subgoal_f${f}_s$SEED.pt --frac $f --seed $SEED
     $RUN leom.train_option --task $TASK $L --latents $LAT --heads $RUNS/heads_f${f}_s$SEED.pt \
-      --out $RUNS/option_f${f}_s$SEED.pt --frac $f --seed $SEED
+      --subgoal $RUNS/subgoal_f${f}_s$SEED.pt --out $RUNS/option_f${f}_s$SEED.pt --frac $f --seed $SEED
     $RUN leom.evaluate --task $TASK $L --latents $LAT --heads $RUNS/heads_f${f}_s$SEED.pt \
-      --option $RUNS/option_f${f}_s$SEED.pt --method hier --goal-offset 100 --budget 200 \
-      --num-eval 100 --seed $SEED --frac $f --tag frac$f
+      --option $RUNS/option_f${f}_s$SEED.pt --method hier --search learned --subgoal $RUNS/subgoal_f${f}_s$SEED.pt \
+      --goal-offset 100 --budget 200 --num-eval 100 --seed $SEED --frac $f --tag frac$f
   done
   ;;
 
 swap)  # Phase 3 signature: swap the controller, re-learn only O and d_H in imagination, no new data
+  need_subgoal swap
   WEAK="--weak-cap 0.5"
-  COMMON="--task $TASK $L --latents $LAT --heads $HEADS --method hier --goal-offset 100 --budget 200 --num-eval 100 --seed $SEED"
+  COMMON="--task $TASK $L --latents $LAT --heads $HEADS --method hier $LEARNED --goal-offset 100 --budget 200 --num-eval 100 --seed $SEED"
   $RUN leom.evaluate $COMMON --option $OPT --tag swap_original
   $RUN leom.evaluate $COMMON --option $OPT $WEAK --tag swap_weak_before   # stale option model
   # step-0 row of this run = calibration after the swap, before re-learning
   $RUN leom.train_option --task $TASK $L --latents $LAT --heads $HEADS --init $OPT --controller weak \
-    $WEAK --out $RUNS/option_weak_s$SEED.pt --rounds 4 --seed $SEED
+    $WEAK --subgoal $SUB --out $RUNS/option_weak_s$SEED.pt --rounds 4 --seed $SEED
   $RUN leom.evaluate $COMMON --option $RUNS/option_weak_s$SEED.pt $WEAK --tag swap_weak_after
   ;;
 
