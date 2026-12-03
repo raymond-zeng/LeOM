@@ -34,12 +34,13 @@ fi
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 
 STAGE="${1:-pusht_train}"
+SUBSTAGE="${2:-all}"
 SEED="${SEED:-0}"
 FLOW_STEPS="${FLOW_STEPS:-8}"
 FLOW_TEMP="${FLOW_TEMP:-1.0}"
 
 echo "=========================================="
-echo "Flow Matching Subgoal Runner (STAGE=$STAGE, SEED=$SEED, steps=$FLOW_STEPS, temp=$FLOW_TEMP)"
+echo "Flow Matching Subgoal Runner (STAGE=$STAGE, SUBSTAGE=$SUBSTAGE, SEED=$SEED, steps=$FLOW_STEPS, temp=$FLOW_TEMP)"
 echo "Job ID: ${SLURM_JOB_ID:-local}"
 echo "Date: $(date)"
 echo "Node: $(hostname)"
@@ -80,13 +81,17 @@ pusht_eval_100|pusht_eval_150)
     --goal-offset "$OFF" --budget "$BUD" --num-eval 1000 --seed "$SEED" --eval-split val
     --subgoal "$PUSHT_SUB_FM" --snap 0 --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP"
   )
-  python -m leom.evaluate "${COMMON[@]}" --method proposer \
-    --tag "fm_proposer_off${OFF}_snap0_s${SEED}"
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "p1" ] || [ "$SUBSTAGE" = "proposer" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --method proposer \
+      --tag "fm_proposer_off${OFF}_snap0_s${SEED}"
+  fi
   for cost in hilbert dH; do
-    python -m leom.evaluate "${COMMON[@]}" \
-      --method hier --option "$PUSHT_OPT" --cost "$cost" --w-dist 4 \
-      --search learned --mix-bank 0.0 --p-direct 0.8 --min-hop-dist 5.0 \
-      --tag "fm_${cost}_w4p0_off${OFF}_snap0_direct0p8_s${SEED}"
+    if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "$cost" ] || { [ "$SUBSTAGE" = "p1" ] && [ "$cost" = "hilbert" ]; }; then
+      python -m leom.evaluate "${COMMON[@]}" \
+        --method hier --option "$PUSHT_OPT" --cost "$cost" --w-dist 4 \
+        --search learned --mix-bank 0.0 --p-direct 0.8 --min-hop-dist 5.0 \
+        --tag "fm_${cost}_w4p0_off${OFF}_snap0_direct0p8_s${SEED}"
+    fi
   done
   ;;
 
@@ -102,7 +107,13 @@ pusht_aniso_train)
   ;;
 
 pusht_aniso_eval)
-  for pair in "50:150" "100:300"; do
+  case "$SUBSTAGE" in
+    all) PAIRS=("50:150" "100:300") ;;
+    50)  PAIRS=("50:150") ;;
+    100) PAIRS=("100:300") ;;
+    *) echo "Unknown SUBSTAGE=$SUBSTAGE for pusht_aniso_eval"; exit 1 ;;
+  esac
+  for pair in "${PAIRS[@]}"; do
     OFF="${pair%%:*}"
     BUD="${pair##*:}"
     COMMON=(
@@ -136,7 +147,15 @@ cube_train)
   ;;
 
 cube_eval)
-  for off in 50 100 150; do
+  case "$SUBSTAGE" in
+    all)    CUBE_OFFS=(50 100 150) ;;
+    50_100) CUBE_OFFS=(50 100) ;;
+    150)    CUBE_OFFS=(150) ;;
+    50)     CUBE_OFFS=(50) ;;
+    100)    CUBE_OFFS=(100) ;;
+    *) echo "Unknown SUBSTAGE=$SUBSTAGE for cube_eval"; exit 1 ;;
+  esac
+  for off in "${CUBE_OFFS[@]}"; do
     for mult in 2 1; do
       bud=$((mult * off))
       COMMON=(
