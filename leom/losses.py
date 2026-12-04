@@ -115,6 +115,36 @@ def hilbert_loss(head, target_head, z, z_next, g, is_goal, expectile=0.95,
     return (w * adv.square()).mean()
 
 
+def smdp_td_loss(head, target_head, z0, landing, tau, g, is_goal,
+                 expectile: float = 0.8, gamma: float = 0.99):
+    """SMDP option-Bellman expectile TD on a directed quasimetric V = -d_H(z, g).
+
+    For an imagined hop z0 -> landing taking `tau` predictor steps:
+      R(tau) = (1 - gamma^tau) / (1 - gamma)
+      target = -R(tau) + gamma^tau * (1 - is_goal) * (-target_head(landing, g))
+    Rows where z0 == g already have V(z0, g) = 0 by quasimetric construction.
+    Upper expectile regression on V (lower expectile on d_H) propagates shortest
+    controller-time paths across multiple hops without dual multipliers or
+    artificial failure cliffs.
+    """
+    with torch.no_grad():
+        g_tau = gamma ** tau
+        cost_step = (1.0 - g_tau) / (1.0 - gamma)
+        v_next = -target_head(landing, g)
+        target = -cost_step + g_tau * (1.0 - is_goal.float()) * v_next
+        already = (z0 - g).norm(dim=-1) < 1e-3
+        target = torch.where(already, torch.zeros_like(target), target)
+    v = -head(z0, g)
+    adv = target - v
+    w = torch.where(adv > 0, expectile, 1.0 - expectile)
+    loss = (w * adv.square()).mean()
+    return loss, {
+        'td_loss': loss.item(),
+        'd_mean': (-v).mean().item(),
+        'd_target': (-target).mean().item(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # option model
 # ---------------------------------------------------------------------------

@@ -48,6 +48,9 @@ class PlannerConfig:
     mix_bank: float = 0.0  # 'learned': fraction of candidate sequences sampled from _support bank
     flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
     flow_temp: float = 0.0  # override FlowMatchingSubgoalHead sampling temp (0: model default)
+    guide_scale: float = 0.0  # option-guided flow sampling step scale (0: off)
+    guide_every: int = 2  # apply option guidance every N Euler steps (final step always unguided)
+    guide_clip: float = 1.0  # per-sample RMS clip for option guidance gradient
     p_direct: float = 0.8  # direct-goal gate: command goal directly when om gives p >= p_direct (0: off)
     # execute the plan's hops in order up to its best prefix, replanning only after a
     # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
@@ -249,6 +252,31 @@ class CommandPlanner:
         mix_mask = mix_mask.flatten()
         non_direct = ~direct
 
+        use_guidance = (
+            isinstance(self.proposer, FlowMatchingSubgoalHead)
+            and c.guide_scale > 0.0
+            and not c.score.startswith('commanded')
+        )
+        diff_cost = not hasattr(self.cost, 'graph')
+
+        def _guide_energy(cz, cc, cg):
+            out = self.om(cz, cc)
+            self.om_rows += len(cz)
+            p = torch.sigmoid(out['p_logit'])
+            if c.score == 'progress':
+                e = c.w_tau * out['tau']
+                if diff_cost:
+                    v_curr = self.cost(cz, cg)
+                    v_land = self.cost(out['landing'], cg)
+                    e = e + c.w_dist * (p * v_land + (1.0 - p) * v_curr)
+                if c.p_min > 0.0:
+                    e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
+                return e
+            e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4))
+            if diff_cost:
+                e = e + c.w_dist * self.cost(out['landing'], cg)
+            return e
+
         def _sample_hop(rows_mask, cur_z, cur_g):
             out = cur_z.new_empty(int(rows_mask.sum()), D)
             is_mix = mix_mask[rows_mask]
@@ -256,11 +284,20 @@ class CommandPlanner:
             if is_prop.any():
                 k = torch.randint(1, self.proposer.k_max + 1, (int(is_prop.sum()),), device=z.device)
                 if isinstance(self.proposer, FlowMatchingSubgoalHead):
-                    cp = self.proposer.sample(
-                        cur_z[is_prop], cur_g[is_prop], k,
-                        steps=c.flow_steps or None,
-                        temp=c.flow_temp or None,
-                    )
+                    if use_guidance:
+                        cp = self.proposer.sample_guided(
+                            cur_z[is_prop], cur_g[is_prop], k, _guide_energy,
+                            guide_scale=c.guide_scale, guide_every=c.guide_every,
+                            guide_clip=c.guide_clip,
+                            steps=c.flow_steps or None,
+                            temp=c.flow_temp or None,
+                        )
+                    else:
+                        cp = self.proposer.sample(
+                            cur_z[is_prop], cur_g[is_prop], k,
+                            steps=c.flow_steps or None,
+                            temp=c.flow_temp or None,
+                        )
                 else:
                     cp = self.proposer(cur_z[is_prop], cur_g[is_prop], k)
                 if c.snap > 0:

@@ -176,7 +176,8 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     # planning
     # hilbert until d_H ranks reliably (PushT offset 100: 45% with hilbert vs 4% with dH)
-    ap.add_argument('--cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'hilbert_linear', 'dH', 'ngc'))
+    ap.add_argument('--cost', default='hilbert',
+                    choices=('l2', 'qrl', 'hilbert', 'hilbert_linear', 'dH', 'dH_linear', 'ngc'))
     ap.add_argument('--score', default='landing', choices=('landing', 'commanded', 'commanded_wfail', 'progress'))
     ap.add_argument('--p-min', type=float, default=PlannerConfig.p_min,
                     help='reachability constraint for --score progress (0: unconstrained)')
@@ -194,6 +195,12 @@ def main():
                     help='override FlowMatchingSubgoalHead Euler steps (0: model default)')
     ap.add_argument('--flow-temp', type=float, default=0.0,
                     help='override FlowMatchingSubgoalHead sampling temp (0: model default)')
+    ap.add_argument('--guide-scale', type=float, default=PlannerConfig.guide_scale,
+                    help='option-guided flow sampling scale (0: off)')
+    ap.add_argument('--guide-every', type=int, default=PlannerConfig.guide_every,
+                    help='apply option guidance every N Euler steps')
+    ap.add_argument('--guide-clip', type=float, default=PlannerConfig.guide_clip,
+                    help='per-sample RMS clip for option guidance gradient')
     ap.add_argument('--p-direct', type=float, default=PlannerConfig.p_direct,
                     help='direct-goal gate: command goal directly when om gives p >= p_direct (0: off)')
     ap.add_argument('--min-hop-dist', type=float, default=PlannerConfig.min_hop_dist,
@@ -251,8 +258,11 @@ def main():
     if args.option:
         om, dH, ocfg = load_option(args.option, dev)
         heads['dH'] = dH
-    needed_head = 'hilbert' if args.cost in ('hilbert', 'hilbert_linear') else args.cost
-    if args.method in ('hier', 'cem') and args.cost in ('qrl', 'hilbert', 'hilbert_linear', 'dH') and needed_head not in heads:
+    needed_head = ('hilbert' if args.cost in ('hilbert', 'hilbert_linear')
+                   else 'dH' if args.cost in ('dH', 'dH_linear') else args.cost)
+    if (args.method in ('hier', 'cem')
+            and args.cost in ('qrl', 'hilbert', 'hilbert_linear', 'dH', 'dH_linear')
+            and needed_head not in heads):
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
     eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
     pi = HeadController(heads['controller']) if 'controller' in heads else None
@@ -262,7 +272,8 @@ def main():
                       buf.action_mean, buf.action_std,
                       aniso_dim=args.weak_aniso_dim, aniso_scale=args.weak_aniso_scale,
                       aniso_sign=args.weak_aniso_sign)
-    cost = make_cost(args.cost, heads, buf) if args.method in ('hier', 'cem') else None
+    cost_gamma = ocfg.get('dH_gamma', 0.99) if (args.cost == 'dH_linear' and ocfg) else 0.99
+    cost = make_cost(args.cost, heads, buf, gamma=cost_gamma) if args.method in ('hier', 'cem') else None
 
     reset_kw, finetune, agent, bank = {}, None, None, None
     dataset = swm.data.load_dataset(args.dataset or task['dataset'])
@@ -273,6 +284,7 @@ def main():
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             mix_bank=args.mix_bank, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
+                            guide_scale=args.guide_scale, guide_every=args.guide_every, guide_clip=args.guide_clip,
                             p_direct=args.p_direct, min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
@@ -355,7 +367,8 @@ def main():
             'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist, 'p_direct': args.p_direct,
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
             'subgoal': args.subgoal or '', 'snap': args.snap, 'mix_bank': args.mix_bank,
-            'flow_steps': args.flow_steps, 'flow_temp': args.flow_temp}
+            'flow_steps': args.flow_steps, 'flow_temp': args.flow_temp,
+            'guide_scale': args.guide_scale, 'guide_every': args.guide_every}
            if args.method == 'hier' else {}),
         'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,

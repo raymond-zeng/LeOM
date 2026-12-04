@@ -8,7 +8,7 @@ registered with reaches_encoder=False.
 
 import torch
 
-from leom.distance import hop_qrl_step
+from leom.distance import hop_qrl_step, hop_smdp_td_step
 from leom.heads import FlowMatchingSubgoalHead
 from leom.hops import Hops
 from leom.losses import option_loss
@@ -52,6 +52,34 @@ def dH_step(head, dual, opt, dual_opt, hops: Hops, idx, buffer, T_max,
     (loss + loss_dual).backward()
     opt.step()
     dual_opt.step()
+    return {f'dH_{k}': v for k, v in stats.items()}
+
+
+def dH_smdp_step(head, target_head, opt, hops: Hops, idx, buffer, eps: float,
+                 gen=None, chained: Hops | None = None, chained_idx=None,
+                 keep: torch.Tensor | None = None, expectile: float = 0.8,
+                 gamma: float = 0.99, tau_ema: float = 0.005,
+                 p_land: float = 0.25, p_cmd: float = 0.25):
+    """SMDP expectile-TD update for directed controller-time d_H with target EMA."""
+    if keep is not None:
+        valid = idx[keep[idx]]
+        if len(valid) > 0:
+            idx = valid
+    c_sub = None
+    if chained is not None and chained_idx is not None:
+        c_sub = chained.index(chained_idx)
+    loss, stats = hop_smdp_td_step(
+        head, target_head, hops.index(idx), buffer, eps, gen,
+        chained=c_sub, expectile=expectile, gamma=gamma,
+        p_land=p_land, p_cmd=p_cmd,
+    )
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+    opt.step()
+    with torch.no_grad():
+        for p, q in zip(head.parameters(), target_head.parameters()):
+            q.lerp_(p, tau_ema)
     return {f'dH_{k}': v for k, v in stats.items()}
 
 

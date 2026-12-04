@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from leom.hops import Hops
-from leom.losses import hilbert_loss, qrl_loss
+from leom.losses import hilbert_loss, qrl_loss, smdp_td_loss
 
 
 def push_pairs(buffer, B, same_traj_frac=0.5, gen=None):
@@ -61,6 +61,55 @@ def hop_qrl_step(head, dual, hops: Hops, buffer, gen=None, same_traj_frac=0.5,
     fa, fb = push_pairs(buffer, len(hops), same_traj_frac, gen)
     far = torch.cat([head(fa, fb), head(hops.z0[~ok], hops.command[~ok])])
     return qrl_loss(d_local, cost, far, dual, **qrl_kw)
+
+
+def hop_smdp_td_step(head, target_head, hops: Hops, buffer, eps: float, gen=None,
+                     chained: Hops | None = None, expectile: float = 0.8,
+                     gamma: float = 0.99, p_land: float = 0.25, p_cmd: float = 0.25):
+    """Rung 5 (SMDP Expectile-TD): directed controller-time Bellman backup on
+    `QuasimetricHead` over imagined hops.
+
+    Goals mix three sources:
+      - `p_land`: hindsight landing (or reached command) with is_goal=True,
+        anchoring 1-hop duration d_H(z0, landing) -> (1 - gamma^tau)/(1 - gamma).
+      - `p_cmd`: the hop's own command (including unreached commands, backed up
+        via multi-hop TD rather than falsely pushed to margin=200).
+      - remaining `1 - p_land - p_cmd`: random buffer states for global multi-hop
+        coverage (including unreachable / backward goals -> 1 / (1 - gamma)).
+    """
+    z0, cmd, land, tau, ok = hops.z0, hops.command, hops.landing, hops.tau, hops.success
+    if chained is not None and len(chained) > 0:
+        z0 = torch.cat([z0, chained.z0])
+        cmd = torch.cat([cmd, chained.command])
+        land = torch.cat([land, chained.landing])
+        tau = torch.cat([tau, chained.tau])
+        ok = torch.cat([ok, chained.success])
+
+    B, dev = len(z0), z0.device
+    g_dev = gen.device if gen is not None else dev
+    u = torch.rand(B, generator=gen, device=g_dev).to(dev)
+
+    # Default: random buffer goals
+    g = buffer.z[buffer.random_rows(B, gen)]
+    is_goal = (land - g).norm(dim=-1) < eps
+
+    # Command goals (ok commands arrived within eps -> is_goal=True; ~ok backed up)
+    m_cmd = (u >= p_land) & (u < p_land + p_cmd)
+    if m_cmd.any():
+        g = torch.where(m_cmd[:, None], cmd, g)
+        is_goal = torch.where(m_cmd, ok | ((land - cmd).norm(dim=-1) < eps), is_goal)
+
+    # Hindsight landing goals (only for hops that actually moved, avoiding z0 == land)
+    moved = (land - z0).norm(dim=-1) > 1e-3
+    m_land = (u < p_land) & moved
+    if m_land.any():
+        use_cmd = (torch.rand(B, generator=gen, device=g_dev).to(dev) < 0.5) & ok
+        h_goal = torch.where(use_cmd[:, None], cmd, land)
+        g = torch.where(m_land[:, None], h_goal, g)
+        is_goal = torch.where(m_land, torch.ones_like(is_goal), is_goal)
+
+    return smdp_td_loss(head, target_head, z0, land, tau, g, is_goal,
+                        expectile=expectile, gamma=gamma)
 
 
 class HilbertTrainer:
@@ -130,7 +179,7 @@ class NGC:
         return (dz + to_goal[inv[:, None], nz]).min(-1).values
 
 
-def make_cost(name: str, heads: dict | None = None, buffer=None):
+def make_cost(name: str, heads: dict | None = None, buffer=None, gamma: float = 0.99):
     """cost(z, g) -> (N,) for the ladder rung `name`."""
     heads = heads or {}
     if name == 'l2':
@@ -145,9 +194,12 @@ def make_cost(name: str, heads: dict | None = None, buffer=None):
                 return head(z, g)
             return torch.cat([head(z[i:i + chunk], g[i:i + chunk]) for i in range(0, len(z), chunk)])
         return dH_batched
+    if name in ('dH_linear', 'dH_undiscounted'):
+        base = make_cost('dH', heads)
+        log_gamma = np.log(gamma)
+        return lambda z, g: torch.log((1.0 - (1.0 - gamma) * base(z, g)).clamp(min=1e-4)) / log_gamma
     if name in ('hilbert_linear', 'hilbert_undiscounted'):
         head = heads['hilbert']
-        gamma = 0.99
         log_gamma = np.log(gamma)
         return lambda z, g: torch.log((1.0 - (1.0 - gamma) * head(z, g)).clamp(min=1e-4)) / log_gamma
     if name == 'ngc':

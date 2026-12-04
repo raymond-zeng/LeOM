@@ -20,6 +20,7 @@ the same command resumes after the last finished round.
 """
 
 import argparse
+import copy
 from pathlib import Path
 
 import torch
@@ -34,8 +35,8 @@ from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import load_lewm
 from leom.metrics import anchor_candidates, per_anchor_spearman, reliability
 from leom.planner import CommandPlanner, HierAgent, PlannerConfig, imagined_episodes
-from leom.stage2 import (ImaginedTrajPool, dH_step, evaluate_option_model, label_mask,
-                         option_step, subgoal_adapt_step)
+from leom.stage2 import (ImaginedTrajPool, dH_smdp_step, dH_step, evaluate_option_model,
+                         label_mask, option_step, subgoal_adapt_step)
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
 from leom.train_subgoal import load_subgoal, subgoal_checkpoint
@@ -111,7 +112,7 @@ def main():
     ap.add_argument('--pair-frac', type=float, default=0.3)
     ap.add_argument('--coverage-episodes', type=int, default=256)
     ap.add_argument('--coverage-steps', type=int, default=30)
-    ap.add_argument('--plan-cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH'),
+    ap.add_argument('--plan-cost', default='hilbert', choices=('l2', 'qrl', 'hilbert', 'dH', 'dH_linear'),
                     help="the coverage planner's cost; match evaluate's --cost")
     ap.add_argument('--subgoal', help='train_subgoal checkpoint: the coverage planner then proposes '
                                       'with it (search=learned), as evaluate --search learned does')
@@ -121,6 +122,12 @@ def main():
                     help='override FlowMatchingSubgoalHead Euler steps during coverage (0: model default)')
     ap.add_argument('--flow-temp', type=float, default=0.0,
                     help='override FlowMatchingSubgoalHead sampling temp during coverage (0: model default)')
+    ap.add_argument('--guide-scale', type=float, default=PlannerConfig.guide_scale,
+                    help='option-guided flow sampling scale during coverage (0: off)')
+    ap.add_argument('--guide-every', type=int, default=PlannerConfig.guide_every,
+                    help='apply option guidance every N Euler steps during coverage')
+    ap.add_argument('--guide-clip', type=float, default=PlannerConfig.guide_clip,
+                    help='per-sample RMS clip for option guidance gradient during coverage')
     ap.add_argument('--adapt-subgoal', action='store_true',
                     help='co-adapt the subgoal proposer in imagination to the current controller pi')
     ap.add_argument('--subgoal-out', help='where to save the adapted subgoal checkpoint (default: <out>.subgoal.pt)')
@@ -141,6 +148,14 @@ def main():
     # push-up saturation in blocks, as d_psi's in train_heads: at 4 x T_max (32) the
     # push stopped before goals 20-30 blocks away were ordered (Spearman fell to 0.31)
     ap.add_argument('--qrl-margin', type=float, default=200.0)
+    ap.add_argument('--dH-loss', default='qrl', choices=('qrl', 'smdp_td'),
+                    help='objective for controller-time quasimetric d_H: qrl or smdp_td (expectile option-Bellman TD)')
+    ap.add_argument('--dH-expectile', type=float, default=0.8,
+                    help='expectile tau for --dH-loss smdp_td (upper expectile on V = -d_H)')
+    ap.add_argument('--dH-gamma', type=float, default=0.99,
+                    help='per-step discount factor for --dH-loss smdp_td')
+    ap.add_argument('--dH-tau-ema', type=float, default=0.005,
+                    help='target EMA rate for --dH-loss smdp_td')
     ap.add_argument('--ngc', action='store_true', help='include NGC in the ladder eval')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
@@ -171,6 +186,7 @@ def main():
     opt_dH = torch.optim.AdamW(dH.parameters(), lr=args.lr, weight_decay=1e-4)
     dual = QRLDual().to(dev)
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
+    dH_target = copy.deepcopy(dH).requires_grad_(False) if args.dH_loss == 'smdp_td' else None
     margin = args.qrl_margin
 
     if args.adapt_subgoal and not args.subgoal:
@@ -219,6 +235,8 @@ def main():
     state_path = out.with_name(f'{out.stem}.state.pt')
     parts = {'option_model': om, 'dH': dH, 'opt_om': opt_om, 'opt_dH': opt_dH,
              'dual': dual, 'dual_opt': dual_opt}
+    if dH_target is not None:
+        parts['dH_target'] = dH_target
     if args.adapt_subgoal:
         parts['proposer'] = proposer
         parts['opt_subgoal'] = opt_subgoal
@@ -243,7 +261,9 @@ def main():
     pcfg = PlannerConfig(T_max=T, eps=eps, samples=128, elites=16, support=128, bank_sample=4096,
                          search='learned' if args.subgoal else 'unconstrained',
                          mix_bank=args.mix_bank,
-                         flow_steps=args.flow_steps, flow_temp=args.flow_temp)
+                         flow_steps=args.flow_steps, flow_temp=args.flow_temp,
+                         guide_scale=args.guide_scale, guide_every=args.guide_every,
+                         guide_clip=args.guide_clip)
     for rnd in range(start, args.rounds + 1):
         new = generate_hops(ll, pi, buf, proposal, args.pool, T, eps, unc, gen=gen,
                             pairs=pairs, pair_frac=args.pair_frac)
@@ -271,15 +291,22 @@ def main():
             ch_idx = None
             if chained_hops is not None and len(chained_hops) > 0:
                 ch_idx = torch.randint(len(chained_hops), (min(args.batch, len(chained_hops)),), generator=gen).to(dev)
-            st.update(dH_step(dH, dual, opt_dH, dual_opt, hops, idx, buf, T, args.fail_penalty,
-                              gen, margin=margin, chained=chained_hops, chained_idx=ch_idx,
-                              keep=keep))
+            if args.dH_loss == 'smdp_td':
+                st.update(dH_smdp_step(
+                    dH, dH_target, opt_dH, hops, idx, buf, eps, gen,
+                    chained=chained_hops, chained_idx=ch_idx, keep=keep,
+                    expectile=args.dH_expectile, gamma=args.dH_gamma, tau_ema=args.dH_tau_ema,
+                ))
+            else:
+                st.update(dH_step(dH, dual, opt_dH, dual_opt, hops, idx, buf, T, args.fail_penalty,
+                                  gen, margin=margin, chained=chained_hops, chained_idx=ch_idx,
+                                  keep=keep))
         # coverage: run the hierarchy inside the frozen model, harvest where it searched
         om.eval()
         dH.eval()
         if proposer is not None:
             proposer.eval()
-        plan_cost_fn = make_cost(args.plan_cost, {**heads, 'dH': dH})
+        plan_cost_fn = make_cost(args.plan_cost, {**heads, 'dH': dH}, gamma=args.dH_gamma)
         planner = CommandPlanner(om, plan_cost_fn, buf.z, pcfg, proposer=proposer)
         agent = HierAgent(ll, pi, om, planner, uncertainty=unc, proposal=proposal, pairs=pairs)
         if args.adapt_subgoal:
@@ -308,7 +335,8 @@ def main():
         ck = {
             'option_model': om.state_dict(), 'dH': dH.state_dict(),
             'cfg': {'latent_dim': D, 'hidden': args.hidden, 'n_modes': args.n_modes,
-                    'T_max': T, 'eps': eps, 'u_max': u_max},
+                    'T_max': T, 'eps': eps, 'u_max': u_max,
+                    'dH_loss': args.dH_loss, 'dH_gamma': args.dH_gamma},
             'args': vars(args),
         }
         save_atomic(ck, out)  # latest, read by evaluate

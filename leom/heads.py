@@ -305,6 +305,60 @@ class FlowMatchingSubgoalHead(nn.Module):
             r = r + dt * self.velocity(r, t, h_cond)
         return anc + r * self.scale
 
+    def sample_guided(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor,
+                      energy_fn, guide_scale: float = 0.5, guide_every: int = 2,
+                      guide_clip: float = 1.0, steps: int | None = None,
+                      temp: float | None = None, gen=None,
+                      chunk: int = 16384) -> torch.Tensor:
+        """Option-guided ODE sampling: steers the Euler trajectory toward lower
+        `energy_fn(z, c_hat, g)` evaluated on the 1-step clean endpoint estimate
+        `c_hat = anc + (r_t + (1 - t) * v_t) * scale`. The final Euler step is
+        always unguided so proposals project back onto the latent manifold.
+        """
+        if guide_scale <= 0.0:
+            return self.sample(z, g, k, steps=steps, temp=temp, gen=gen, chunk=chunk)
+        steps = self.n_steps if steps is None else steps
+        temp = self.temp if temp is None else temp
+        if len(z) > chunk:
+            return torch.cat([
+                self.sample_guided(
+                    z[i:i + chunk], g[i:i + chunk], k[i:i + chunk], energy_fn,
+                    guide_scale=guide_scale, guide_every=guide_every, guide_clip=guide_clip,
+                    steps=steps, temp=temp, gen=gen, chunk=chunk,
+                )
+                for i in range(0, len(z), chunk)
+            ])
+        B = z.size(0)
+        with torch.no_grad():
+            anc = self.anchor(z, g, k)
+            h_cond = self._encode_cond(z, g, k)
+            if gen is not None:
+                r = torch.randn((B, self.latent_dim), generator=gen, device=gen.device, dtype=z.dtype).to(z.device)
+            else:
+                r = torch.randn((B, self.latent_dim), device=z.device, dtype=z.dtype)
+            r = r * temp
+        dt = 1.0 / max(1, steps)
+        stride = max(1, guide_every)
+        clip = max(float(guide_clip), 1e-6)
+        for i in range(steps):
+            t_val = i * dt
+            with torch.no_grad():
+                t = torch.full((B, 1), t_val, device=z.device, dtype=z.dtype)
+                v_t = self.velocity(r, t, h_cond)
+            if i < steps - 1 and (i % stride == 0):
+                with torch.enable_grad():
+                    r1_hat = (r + (1.0 - t_val) * v_t).detach().requires_grad_(True)
+                    c_hat = anc + r1_hat * self.scale
+                    energy = energy_fn(z, c_hat, g)
+                    grad_r = torch.autograd.grad(energy.sum(), r1_hat, allow_unused=True)[0]
+                if grad_r is not None:
+                    grad_r = torch.nan_to_num(grad_r.detach(), nan=0.0, posinf=0.0, neginf=0.0)
+                    g_rms = grad_r.pow(2).mean(dim=-1, keepdim=True).sqrt()
+                    step_g = grad_r * (clip / g_rms.clamp(min=1e-8)).clamp(max=1.0)
+                    v_t = v_t - guide_scale * step_g
+            r = r + dt * v_t
+        return anc + r * self.scale
+
     def forward(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor,
                 steps: int | None = None, temp: float | None = None) -> torch.Tensor:
         return self.sample(z, g, k, steps=steps, temp=temp)
