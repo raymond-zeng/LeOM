@@ -95,6 +95,22 @@ pusht_eval_100|pusht_eval_150)
   done
   ;;
 
+pusht_eval_150_nogate)
+  COMMON=(
+    --task pusht --lewm "$PUSHT_LEWM" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val
+    --subgoal "$PUSHT_SUB_FM" --snap 0 --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP"
+  )
+  for cost in hilbert dH; do
+    if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "$cost" ]; then
+      python -m leom.evaluate "${COMMON[@]}" \
+        --method hier --option "$PUSHT_OPT" --cost "$cost" --w-dist 4 \
+        --search learned --mix-bank 0.0 --p-direct 0.0 --min-hop-dist 5.0 \
+        --tag "fm_${cost}_w4p0_off150_snap0_nogate_s${SEED}"
+    fi
+  done
+  ;;
+
 pusht_aniso_train)
   python -m leom.train_option \
     --task pusht --lewm "$PUSHT_LEWM" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
@@ -177,7 +193,7 @@ cube_eval)
 
 *)
   echo "Unknown STAGE=$STAGE"
-  echo "Valid: pusht_train, pusht_eval_100, pusht_eval_150, pusht_aniso_train, pusht_aniso_eval, cube_train, cube_eval"
+  echo "Valid: pusht_train, pusht_eval_100, pusht_eval_150, pusht_eval_150_nogate, pusht_aniso_train, pusht_aniso_eval, cube_train, cube_eval"
   exit 1
   ;;
 esac

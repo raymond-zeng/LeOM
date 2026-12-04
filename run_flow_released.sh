@@ -46,6 +46,7 @@ fi
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 
 STAGE="${1:-pusht_prep}"
+SUBSTAGE="${2:-all}"
 SEED="${SEED:-0}"
 FLOW_STEPS="${FLOW_STEPS:-8}"
 FLOW_TEMP="${FLOW_TEMP:-1.0}"
@@ -83,8 +84,8 @@ TWOROOM_OPT="runs/tworoom/option_fm_s${SEED}.pt"
 TWOROOM_OPT_ANISO="runs/tworoom/option_aniso_fm_x0p2_s${SEED}.pt"
 TWOROOM_SUB_ANISO="runs/tworoom/option_aniso_fm_x0p2_s${SEED}.subgoal.pt"
 
-export LEOM_RESULTS=results/flow_subgoal
-mkdir -p results/flow_subgoal/pusht results/flow_subgoal/cube results/flow_subgoal/tworoom
+export LEOM_RESULTS="${LEOM_RESULTS:-results/flow_subgoal}"
+mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/tworoom"
 
 case "$STAGE" in
 
@@ -151,6 +152,23 @@ pusht_eval_100_fm|pusht_eval_150_fm)
       --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
       --p-direct 0.8 --min-hop-dist 5.0 \
       --tag "fm_${cost}_w4p0_off${OFF}_snap0_direct0p8_s${SEED}"
+  done
+  ;;
+
+pusht_eval_150_fm_nogate)
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val
+  )
+  for cost in hilbert dH; do
+    if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "$cost" ]; then
+      python -m leom.evaluate "${BASE[@]}" \
+        --method hier --option "$PUSHT_OPT" --cost "$cost" --w-dist 4 \
+        --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+        --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+        --p-direct 0.0 --min-hop-dist 5.0 \
+        --tag "fm_${cost}_w4p0_off150_snap0_nogate_s${SEED}"
+    fi
   done
   ;;
 
