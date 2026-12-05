@@ -52,7 +52,7 @@ for m in "${MODES[@]}"; do
       sub ctl-aniso-o50   --time=02:00:00 ctl_pusht_aniso_o50 >/dev/null
       sub ctl-aniso-o100a --time=02:00:00 ctl_pusht_aniso_o100a >/dev/null
       sub ctl-aniso-o100b --time=02:00:00 ctl_pusht_aniso_o100b >/dev/null
-      sub ctl-cube        --time=01:00:00 ctl_cube >/dev/null
+      sub ctl-cube        --time=02:00:00 ctl_cube >/dev/null
       sub ctl-pusht-wd    --time=02:00:00 ctl_pusht_std_wdist >/dev/null
       sub ctl-dh-scale    --time=00:20:00 ctl_dh_scale >/dev/null
       ;;
