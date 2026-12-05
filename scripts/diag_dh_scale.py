@@ -27,6 +27,8 @@ BUCKETS = ((1, 5), (6, 20), (21, 60))
 
 
 def stats(d: torch.Tensor) -> dict:
+    if d.numel() == 0:  # e.g. no long offsets in short episodes
+        return dict.fromkeys(('mean', 'p10', 'p50', 'p90'), float('nan'))
     q = torch.quantile(d.float().flatten().cpu(), torch.tensor([0.1, 0.5, 0.9])).tolist()
     return {'mean': d.float().mean().item(), 'p10': q[0], 'p50': q[1], 'p90': q[2]}
 
