@@ -38,13 +38,17 @@ class ModelCEMController(Controller):
 
     def __init__(self, lowlevel: LowLevel, horizon=5, samples=256, elites=32,
                  iters=4, init_std=1.0, proposal: Controller | None = None,
-                 cost=None, a_max=3.0):
+                 cost=None, a_max=3.0, act_filter=None):
         self.ll = lowlevel
         self.horizon, self.samples, self.elites, self.iters = horizon, samples, elites, iters
         self.init_std = init_std
         self.proposal = proposal
         self.cost = cost or (lambda z, c: (z - c).pow(2).sum(-1))
         self.a_max = a_max
+        # (N, A) -> (N, A) actuator handicap, e.g. `Weakened.apply`. The search then
+        # runs in commanded space: it rolls out and returns the filtered actions, so
+        # `proposal` must be the un-handicapped controller or the filter lands twice.
+        self.act_filter = act_filter
 
     @torch.no_grad()
     def plan(self, window: Window, command: torch.Tensor):
@@ -55,7 +59,8 @@ class ModelCEMController(Controller):
             w = window
             for t in range(H):
                 mean[:, t] = self.proposal(w, command)
-                w = self.ll.step(w, mean[:, t])
+                a_t = mean[:, t] if self.act_filter is None else self.act_filter(mean[:, t])
+                w = self.ll.step(w, a_t)
         std = torch.full_like(mean, self.init_std)
         cmd = command.repeat_interleave(S, 0)
         rep = window.repeat(S)
@@ -66,6 +71,8 @@ class ModelCEMController(Controller):
             acts[:, 0] = mean  # keep the incumbent
             w = rep
             flat = acts.flatten(0, 1)
+            if self.act_filter is not None:
+                flat = self.act_filter(flat.flatten(0, 1)).view_as(flat)
             run = torch.zeros(B * S, device=dev)
             for t in range(H):
                 w = self.ll.step(w, flat[:, t])
@@ -78,7 +85,8 @@ class ModelCEMController(Controller):
         return best
 
     def __call__(self, window, command):
-        return self.plan(window, command)[:, 0]
+        a = self.plan(window, command)[:, 0]
+        return a if self.act_filter is None else self.act_filter(a)
 
 
 class Weakened(Controller):
@@ -105,7 +113,11 @@ class Weakened(Controller):
         self.aniso_sign = aniso_sign
 
     def __call__(self, window, command):
-        a = self.base(window, command).view(-1, self.fs, self.ad).clone()
+        return self.apply(self.base(window, command))
+
+    def apply(self, a: torch.Tensor) -> torch.Tensor:
+        """The handicap alone, on an (N, frameskip * env_action_dim) action block."""
+        a = a.view(-1, self.fs, self.ad).clone()
         if self.max_norm is not None:
             n = a.norm(dim=-1, keepdim=True).clamp(min=1e-8)
             a = a * (self.max_norm / n).clamp(max=1.0)

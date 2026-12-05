@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Submit ICE A/B jobs for Option-Guided Flow Sampling & SMDP Expectile-TD d_H.
-# Usage: ./submit_smdp_guided_ice.sh [guided] [smdp]   (default: both)
+# Usage: ./submit_smdp_guided_ice.sh [guided] [smdp] [controls]   (default: guided smdp)
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p logs
@@ -45,6 +45,16 @@ for m in "${MODES[@]}"; do
 
       j_cb=$(sub td-cube-opt --time=02:00:00 cube_smdp_train)
       sub td-cube-eval --dependency=afterok:$j_cb --time=02:00:00 cube_smdp_eval >/dev/null
+      ;;
+    controls)
+      # eval-only, existing checkpoints; never part of the default so it cannot retrain over them
+      echo "=== Batch C: fallback / cost-scale controls (eval-only) ==="
+      sub ctl-aniso-o50   --time=02:00:00 ctl_pusht_aniso_o50 >/dev/null
+      sub ctl-aniso-o100a --time=02:00:00 ctl_pusht_aniso_o100a >/dev/null
+      sub ctl-aniso-o100b --time=02:00:00 ctl_pusht_aniso_o100b >/dev/null
+      sub ctl-cube        --time=01:00:00 ctl_cube >/dev/null
+      sub ctl-pusht-wd    --time=02:00:00 ctl_pusht_std_wdist >/dev/null
+      sub ctl-dh-scale    --time=00:20:00 ctl_dh_scale >/dev/null
       ;;
     *) echo "Unknown mode: $m" >&2; exit 1 ;;
   esac

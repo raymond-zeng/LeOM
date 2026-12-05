@@ -348,3 +348,46 @@ def test_mix_bank_and_commanded_wfail():
 
 
 
+
+
+def test_cem_act_filter_throttles_exactly_once():
+    """--weak-fallback: the tier-3 search seeded by the un-weakened pi rolls out and
+    returns handicapped actions, throttled once; without a filter it is unchanged."""
+    from leom.controller import ModelCEMController, Weakened
+    from leom.lowlevel import LowLevel, Window
+
+    class PointLL(LowLevel):
+        history_size, latent_dim, action_dim = 1, 2, 2
+
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def next(self, window, a_block):
+            self.seen.append(a_block.clone())
+            return window.last + a_block
+
+    class Left:
+        def __call__(self, window, command):
+            return torch.tensor([[-1.0, 0.5]]).repeat(window.z.size(0), 1)
+
+    weak = Weakened(Left(), frameskip=1, env_action_dim=2, aniso_dim=0, aniso_scale=0.2, aniso_sign=-1)
+    win = Window.single(torch.zeros(3, 2), 2)
+    goal = torch.tensor([[-5.0, 0.0]]).repeat(3, 1)  # only reachable through the throttled direction
+    kw = dict(horizon=2, samples=16, elites=4, iters=2)
+
+    ll = PointLL()
+    a = ModelCEMController(ll, proposal=weak.base, act_filter=weak.apply, **kw)(win, goal)
+    # every rolled-out action went through the handicap: a filtered x is never below -0.2 * a_max
+    assert torch.cat(ll.seen)[:, 0].min() >= -0.2 * 3.0 - 1e-6
+    assert a[:, 0].min() >= -0.2 * 3.0 - 1e-6
+    # the incumbent is throttled once (-1 -> -0.2), not twice (-0.04)
+    assert torch.allclose(ll.seen[0], torch.tensor([[-0.2, 0.5]]).repeat(3, 1))
+
+    # default path: same draws, same output as before the flag existed, and unthrottled
+    torch.manual_seed(0)
+    ref = ModelCEMController(PointLL(), proposal=weak, **kw)(win, goal)
+    torch.manual_seed(0)
+    again = ModelCEMController(PointLL(), proposal=weak, act_filter=None, **kw)(win, goal)
+    assert torch.equal(ref, again)
+    assert ref[:, 0].min() < -0.2 * 3.0  # the unfiltered search does escape the handicap

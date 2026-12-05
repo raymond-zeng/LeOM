@@ -220,6 +220,9 @@ def main():
     ap.add_argument('--p-hi', type=float, default=0.8)
     ap.add_argument('--p-lo', type=float, default=0.4)
     ap.add_argument('--no-fallback', action='store_true', help='pi only, no tier-3 search')
+    ap.add_argument('--weak-fallback', action='store_true',
+                    help='controller swap: tier-3 search acts through the same handicap as pi '
+                         '(default: only pi is weakened, the search is not)')
     ap.add_argument('--cem-horizon', type=int, default=5)
     ap.add_argument('--cem-samples', type=int, default=300)
     ap.add_argument('--cem-iters', type=int, help="default: the task's (LeWM: 30 on PushT, 10 elsewhere)")
@@ -299,8 +302,16 @@ def main():
         bank = buf.z if need_bank else None
         planner = CommandPlanner(om, cost, bank, cfg, buffer=buf if need_bank else None, proposer=proposer,
                                  support_cost=make_cost('l2') if args.cost == 'ngc' else None)
-        fallback = None if args.no_fallback else ModelCEMController(
-            ll, horizon=3, samples=64, iters=3, proposal=pi)
+        if args.weak_fallback and not isinstance(pi, Weakened):
+            raise SystemExit('--weak-fallback needs a weakened pi (--weak-cap / --weak-disable / --weak-aniso-*)')
+        if args.no_fallback:
+            fallback = None
+        elif args.weak_fallback:
+            # seeded by the un-weakened pi: the search applies the handicap itself, once
+            fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3,
+                                          proposal=pi.base, act_filter=pi.apply)
+        else:
+            fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3, proposal=pi)
         ens = heads.get('ensemble')
         agent = HierAgent(ll, pi, om, planner, fallback,
                           uncertainty=ens.disagreement if ens is not None else None)

@@ -69,7 +69,8 @@ CUBE_OPT_QRL="runs/cube/option_fm_s${SEED}.pt"
 CUBE_OPT_SMDP="runs/cube/option_fm_smdp_s${SEED}.pt"
 
 export LEOM_RESULTS=results/smdp_guided
-mkdir -p results/smdp_guided/pusht results/smdp_guided/cube results/smdp_guided/tworoom
+[[ "$STAGE" == ctl_* ]] && export LEOM_RESULTS=results/smdp_controls
+mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/tworoom"
 
 fmt_g() { echo "${1//./p}"; }
 
@@ -294,6 +295,116 @@ cube_smdp_eval)
     python -m leom.evaluate "${BASE[@]}" --cost dH --guide-scale 0.5 --guide-every "$GUIDE_EVERY" \
       --tag "smdp_cube_fm_dH_g0p5_off${OFF}_b${BUD}_s${SEED}"
   done
+  ;;
+
+# ===========================================================================
+# Batch C: fallback / cost-scale controls (eval-only, existing checkpoints)
+#   nofb    --no-fallback: every hop is executed by pi, no tier-3 world-model CEM
+#   weakfb  --weak-fallback: tier-3 CEM acts through the same handicap as pi
+#   wdN     SMDP d_H at --w-dist N (default fallback), the cost-scale test
+# The eval CSV has no fallback column, so the tag carries the arm. Rows go to
+# results/smdp_controls (set above), not into the tracked smdp_guided CSVs.
+# ===========================================================================
+ctl_pusht_aniso_o50|ctl_pusht_aniso_o100a|ctl_pusht_aniso_o100b)
+  case "$STAGE" in
+    *_o50)   OFF=50;  BUD=150; PARTS="nofb weakfb wdist" ;;
+    *_o100a) OFF=100; BUD=300; PARTS="nofb" ;;
+    *_o100b) OFF=100; BUD=300; PARTS="weakfb wdist" ;;
+  esac
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP"
+    --p-direct 0.8 --min-hop-dist 5.0
+    --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1
+    --goal-offset "$OFF" --budget "$BUD" --num-eval 500 --seed "$SEED" --eval-split val
+  )
+  SFX="off${OFF}_b${BUD}_s${SEED}"
+  for part in $PARTS; do
+    case "$part" in
+      nofb|weakfb)
+        [ "$part" = nofb ] && FB=(--no-fallback) || FB=(--weak-fallback)
+        python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_QRL" --cost dH --w-dist 4 "${FB[@]}" \
+          --tag "ctl_aniso_fm_dH_qrl_${part}_${SFX}"
+        python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH --w-dist 4 "${FB[@]}" \
+          --tag "ctl_aniso_fm_dH_smdp_${part}_${SFX}"
+        python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --w-dist 4 "${FB[@]}" \
+          --tag "ctl_aniso_fm_dHlin_smdp_${part}_${SFX}"
+        if [ "$part" = nofb ]; then
+          # the missing data-time baseline under the swap, with and without tier-3
+          python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_QRL" --cost hilbert --w-dist 4 \
+            --tag "ctl_aniso_fm_hilbert_fb_${SFX}"
+          python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_QRL" --cost hilbert --w-dist 4 --no-fallback \
+            --tag "ctl_aniso_fm_hilbert_nofb_${SFX}"
+        fi
+        ;;
+      wdist)
+        for wd in 1 2; do
+          python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH --w-dist "$wd" \
+            --tag "ctl_aniso_fm_dH_smdp_wd${wd}_${SFX}"
+        done
+        ;;
+    esac
+  done
+  ;;
+
+ctl_cube)
+  for pair in "100:200" "150:150"; do
+    OFF="${pair%%:*}"; BUD="${pair##*:}"
+    BASE=(
+      --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS"
+      --method hier
+      --search learned --subgoal "$CUBE_SUB_FM" --snap 0 --mix-bank 0.0
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8
+      --goal-offset "$OFF" --budget "$BUD" --num-eval 100 --seed "$SEED" --eval-split val
+    )
+    SFX="off${OFF}_b${BUD}_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" --option "$CUBE_OPT_QRL" --cost dH --w-dist 4 --no-fallback \
+      --tag "ctl_cube_fm_dH_qrl_nofb_${SFX}"
+    python -m leom.evaluate "${BASE[@]}" --option "$CUBE_OPT_SMDP" --cost dH --w-dist 4 --no-fallback \
+      --tag "ctl_cube_fm_dH_smdp_nofb_${SFX}"
+    python -m leom.evaluate "${BASE[@]}" --option "$CUBE_OPT_SMDP" --cost dH_linear --w-dist 4 --no-fallback \
+      --tag "ctl_cube_fm_dHlin_smdp_nofb_${SFX}"
+    python -m leom.evaluate "${BASE[@]}" --option "$CUBE_OPT_QRL" --cost hilbert --w-dist 4 --no-fallback \
+      --tag "ctl_cube_fm_hilbert_nofb_${SFX}"
+    for wd in 1 2; do
+      python -m leom.evaluate "${BASE[@]}" --option "$CUBE_OPT_SMDP" --cost dH --w-dist "$wd" \
+        --tag "ctl_cube_fm_dH_smdp_wd${wd}_${SFX}"
+    done
+  done
+  ;;
+
+ctl_pusht_std_wdist)
+  for OFF in 100 150; do
+    BUD=$((2 * OFF))
+    BASE=(
+      --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+      --method hier --option "$PUSHT_OPT_SMDP"
+      --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP"
+      --p-direct 0.8 --min-hop-dist 5.0
+      --goal-offset "$OFF" --budget "$BUD" --num-eval 1000 --seed "$SEED" --eval-split val
+    )
+    for wd in 1 2; do
+      python -m leom.evaluate "${BASE[@]}" --cost dH --w-dist "$wd" \
+        --tag "ctl_fm_dH_smdp_wd${wd}_off${OFF}_s${SEED}"
+    done
+  done
+  ;;
+
+ctl_dh_scale)
+  # scale of each cost head on the same validation pairs (no rollouts)
+  PYTHONPATH=. python scripts/diag_dh_scale.py --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" --seed "$SEED" \
+    --option "qrl=$PUSHT_OPT_QRL" --option "smdp=$PUSHT_OPT_SMDP" \
+    --option "aniso_qrl=$PUSHT_OPT_ANISO_QRL" --option "aniso_smdp=$PUSHT_OPT_ANISO_SMDP" \
+    --out "$LEOM_RESULTS/pusht/dh_scale_s${SEED}.json"
+  PYTHONPATH=. python scripts/diag_dh_scale.py --latents "$CUBE_LAT" --heads "$CUBE_HEADS" --seed "$SEED" \
+    --option "qrl=$CUBE_OPT_QRL" --option "smdp=$CUBE_OPT_SMDP" \
+    --out "$LEOM_RESULTS/cube/dh_scale_s${SEED}.json"
+  PYTHONPATH=. python scripts/diag_dh_scale.py --latents "$TWOROOM_LAT" --heads "$TWOROOM_HEADS" --seed "$SEED" \
+    --option "qrl=$TWOROOM_OPT_QRL" --option "smdp=$TWOROOM_OPT_SMDP" \
+    --out "$LEOM_RESULTS/tworoom/dh_scale_s${SEED}.json"
   ;;
 
 *)
