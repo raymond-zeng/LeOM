@@ -71,6 +71,7 @@ CUBE_OPT_SMDP="runs/cube/option_fm_smdp_s${SEED}.pt"
 export LEOM_RESULTS=results/smdp_guided
 [[ "$STAGE" == ctl_* ]] && export LEOM_RESULTS=results/smdp_controls
 [[ "$STAGE" == ctl_om_* ]] && export LEOM_RESULTS="${OM_RESULTS:-results/om_ablation}"
+[[ "$STAGE" == ctl_fail_* ]] && export LEOM_RESULTS="${FAIL_RESULTS:-results/fail_diag}"
 mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/tworoom"
 
 fmt_g() { echo "${1//./p}"; }
@@ -436,6 +437,44 @@ ctl_om_o*)
     --goal-offset "$OFF" --budget "${BUDGET:-$((2 * OFF))}" --num-eval "${NUM_EVAL:-1000}" \
     --seed "$SEED" --eval-split val \
     --tag "ctl_om_fm_hilbert_${ARM}_${FBARM}_off${OFF}_s${SEED}"
+  ;;
+
+# ---------------------------------------------------------------------------
+# Batch E: why solvable episodes fail (eval-only, --trace). Standard PushT,
+# released checkpoints, one eval per job; every row writes *.trace.npz.
+#   ctl_fail_o<OFF>_hier_p<P>    the Batch D landing_nofb arm (gate off, no
+#                                fallback) with planner seed P: same episodes,
+#                                different proposal draws
+#   ctl_fail_o<OFF>_oracle_k<K>  pi tracking the demonstration's true future
+#                                latents every K blocks (what pi can follow)
+# Read with scripts/diag_failures.py.
+# ---------------------------------------------------------------------------
+ctl_fail_o*)
+  spec="${STAGE#ctl_fail_o}"
+  OFF="${spec%%_*}"; rest="${spec#*_}"
+  [[ "$OFF" =~ ^[0-9]+$ ]] || { echo "Bad offset '$OFF' in STAGE=$STAGE"; exit 1; }
+  COMMON=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" --option "$PUSHT_OPT_QRL"
+    --goal-offset "$OFF" --budget "${BUDGET:-$((2 * OFF))}" --num-eval "${NUM_EVAL:-1000}"
+    --seed "$SEED" --eval-split val --trace
+  )
+  case "$rest" in
+    hier_p[0-9]*)
+      P="${rest#hier_p}"
+      python -m leom.evaluate "${COMMON[@]}" \
+        --method hier --cost hilbert --w-dist 4 --score landing \
+        --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+        --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+        --p-direct 0.0 --min-hop-dist 5.0 --no-fallback --plan-seed "$P" \
+        --tag "ctl_fail_fm_hilbert_landing_nofb_off${OFF}_p${P}_s${SEED}"
+      ;;
+    oracle_k[0-9]*)
+      K="${rest#oracle_k}"
+      python -m leom.evaluate "${COMMON[@]}" --method oracle --spacing "$K" \
+        --tag "ctl_fail_oracle_k${K}_off${OFF}_s${SEED}"
+      ;;
+    *) echo "Unknown arm '$rest' in STAGE=$STAGE"; exit 1 ;;
+  esac
   ;;
 
 ctl_dh_scale)

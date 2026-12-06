@@ -293,6 +293,9 @@ def test_direct_goal_gate_and_no_bank():
     assert ag.counts['direct'] == 1
     assert ag.counts['tier_search'] == 0
     assert ag.mode[0].item() == 0
+    # evaluate --trace reads these: nothing was open before the first act, so nothing closed
+    assert ag.last_closed.tolist() == [False] and ag.last_arrived.tolist() == [False]
+    assert (ag.active & (ag.steps == 1)).tolist() == [True]
 
 
 def test_mix_bank_and_commanded_wfail():

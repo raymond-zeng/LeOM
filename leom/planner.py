@@ -423,6 +423,9 @@ class HierAgent:
         self.pred_p = f(B)
         self.steps = f(B, dtype=torch.long)
         self.mode = f(B, dtype=torch.long)  # 0 pi, 1 fallback search
+        # hops closed at the latest act() and which of those arrived (for evaluate --trace)
+        self.last_closed = f(B, dtype=torch.bool)
+        self.last_arrived = f(B, dtype=torch.bool)
         self.hops = []
         self.hop_preds = []  # (pred_p, pred_tau) per closed hop, for real calibration
         self.plan = None  # cfg.commit: the current plan's commands and predictions, per env
@@ -496,6 +499,7 @@ class HierAgent:
         closed = self.active & (arrived | (self.steps >= limit))
         if done is not None:
             closed &= ~done_t
+        self.last_closed, self.last_arrived = closed, closed & arrived
         self._close(closed, z, arrived)
 
         # cfg.commit: an arrived hop hands pi the plan's next command, no replanning

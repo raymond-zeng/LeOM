@@ -29,6 +29,27 @@ def test_latent_policy_drives_pusht(small_lewm):
     assert policy.encoded >= 2 + 2 * (10 // 5)
 
 
+def test_trace_records_one_row_per_block(small_lewm):
+    pytest.importorskip('pymunk')
+    import stable_worldmodel as swm
+
+    ll, _ = small_lewm
+    world = swm.World('swm/PushT-v1', num_envs=2, image_shape=(224, 224), max_episode_steps=12)
+    policy = LatentPolicy(ll, FlatAgent(ZeroController()), torch.zeros(2), torch.ones(2), 'cpu', trace=True)
+    world.set_policy(policy)
+    world.evaluate(episodes=2, seed=0)
+    tr = policy.trace_arrays()
+    blocks = -(-policy.t // policy.fs)  # one row per action block
+    assert tr['d_goal'].shape == (blocks, 2) and tr['done'].shape == (blocks, 2)
+    # PushT's success test, split by term; the joint position error bounds both parts
+    for k in ('err_pos', 'err_agent', 'err_block', 'err_angle'):
+        assert tr[k].shape == (blocks, 2) and np.isfinite(tr[k]).all()
+    assert (tr['err_pos'] >= tr['err_agent'] - 1e-4).all() and (tr['err_pos'] >= tr['err_block'] - 1e-4).all()
+    assert (tr['err_angle'] <= np.pi + 1e-6).all()
+    # off by default: nothing is collected
+    assert LatentPolicy(ll, FlatAgent(ZeroController()), torch.zeros(2), torch.ones(2), 'cpu').trace_arrays() == {}
+
+
 def test_displace_moves_block():
     pytest.importorskip('pymunk')
     import gymnasium as gym

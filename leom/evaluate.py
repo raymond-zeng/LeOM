@@ -50,7 +50,7 @@ class LatentPolicy:
 
     def __init__(self, lowlevel, agent, action_mean, action_std, device,
                  reset_kw=None, action_noise=0.0, displace=None, seed=0,
-                 finetune=None):
+                 finetune=None, trace=False):
         self.ll, self.agent, self.dev = lowlevel, agent, device
         self.mean, self.std = action_mean.cpu().numpy(), action_std.cpu().numpy()
         self.fs = lowlevel.frameskip
@@ -59,6 +59,7 @@ class LatentPolicy:
         self.displace = displace
         self.rng = np.random.default_rng(seed)
         self.finetune = finetune
+        self.trace = {} if trace else None  # --trace: per-block, per-env lists, see _record
         self.encoded = 0
         self.env = None
 
@@ -93,6 +94,8 @@ class LatentPolicy:
         if self.t % self.fs == 0:
             with torch.no_grad():
                 self.block = self.agent.act(self.window, self.goal, done=self.done)
+            if self.trace is not None:
+                self._record()
             raw = self.block.view(n, self.fs, a_dim).cpu().numpy() * self.std + self.mean
             self.raw = raw
             if self.finetune is not None:
@@ -104,6 +107,50 @@ class LatentPolicy:
             displace_pusht(self.env, self.displace[1], self.rng)
         self.t += 1
         return a.astype(np.float32).reshape(self.env.action_space.shape)
+
+
+    def _record(self):
+        """One row per action block, one column per env, taken right after the
+        agent chose the block: where the episode is (latent and, on PushT, true
+        state error to the goal) and what the hierarchy was doing."""
+        z, ag = self.window.last, self.agent
+        row = {'d_goal': (z - self.goal).norm(dim=-1), 'done': torch.as_tensor(self.done.copy())}
+        if isinstance(ag, HierAgent):
+            row.update(
+                d_cmd=(z - ag.cmd).norm(dim=-1), d_cmd_goal=(ag.cmd - self.goal).norm(dim=-1),
+                new_hop=ag.active & (ag.steps == 1),  # a command issued this block
+                closed=ag.last_closed, arrived=ag.last_arrived,  # how the previous hop ended
+                pred_p=ag.pred_p, pred_tau=ag.pred_tau, mode=ag.mode)
+        elif isinstance(ag, OracleAgent):
+            row['oracle_j'] = ag.j
+        err = pusht_state_error(self.env)
+        if err is not None:
+            row.update({k: torch.as_tensor(v) for k, v in err.items()})
+        for k, v in row.items():
+            self.trace.setdefault(k, []).append(v.detach().cpu().clone())
+
+    def trace_arrays(self):
+        """(blocks, envs) arrays of everything _record collected."""
+        return {k: torch.stack(v).numpy() for k, v in (self.trace or {}).items()}
+
+
+def pusht_state_error(envpool):
+    """True-state error to the goal per env, split the way PushT's success test
+    is (eval_state: agent+block position error < 20 and block angle error < pi/9).
+    None for envs without PushT's state layout."""
+    out = {'err_pos': [], 'err_agent': [], 'err_block': [], 'err_angle': []}
+    for e in getattr(envpool, 'envs', ()):
+        u = e.unwrapped
+        goal = getattr(u, 'goal_state', None)
+        if goal is None or not hasattr(u, '_get_obs') or not hasattr(u, 'block'):
+            return None
+        d = np.asarray(goal, dtype=np.float64)[:5] - u._get_obs()[:5]
+        ang = abs(d[4]) % (2 * np.pi)
+        out['err_pos'].append(np.linalg.norm(d[:4]))
+        out['err_agent'].append(np.linalg.norm(d[:2]))
+        out['err_block'].append(np.linalg.norm(d[2:4]))
+        out['err_angle'].append(min(ang, 2 * np.pi - ang))
+    return {k: np.asarray(v, dtype=np.float32) for k, v in out.items()} if out['err_pos'] else None
 
 
 def displace_pusht(envpool, magnitude, rng):
@@ -306,6 +353,11 @@ def main():
     ap.add_argument('--online-finetune', type=int, default=0,
                     help='fine-tune the option model on real hops every N plans')
     ap.add_argument('--save-hops')
+    ap.add_argument('--plan-seed', type=int,
+                    help="reseed the agent's random draws (proposals, search) just before the rollout; "
+                         '--seed still picks the episodes and data split, so runs stay paired')
+    ap.add_argument('--trace', action='store_true',
+                    help='save a per-block, per-episode trace next to the episodes JSON (*.trace.npz)')
     ap.add_argument('--tag', default='')
     ap.add_argument('--device', default='auto')
     args = ap.parse_args()
@@ -440,12 +492,14 @@ def main():
         raise SystemExit('--displace is implemented for pusht only')
     policy = LatentPolicy(ll, agent, buf.action_mean, buf.action_std, dev, reset_kw,
                           args.action_noise, (int(displace[0]), displace[1]) if displace else None,
-                          args.seed, finetune)
+                          args.seed, finetune, trace=args.trace)
     world = swm.World(task['env_name'], num_envs=args.num_eval, image_shape=(224, 224),
                       max_episode_steps=2 * args.budget, **task['env_kwargs'])
     policy.set_world(world)
     world.set_policy(policy)
 
+    if args.plan_seed is not None:
+        torch.manual_seed(args.plan_seed)
     t0 = time.time()
     res = world.evaluate(dataset=eval_ds, episodes_idx=eval_eps, start_steps=eval_starts_arg,
                          goal_offset=eval_offset, eval_budget=args.budget,
@@ -474,6 +528,8 @@ def main():
         'eval_split': args.eval_split,
         'cross_episode': int(args.cross_episode),
     }
+    if args.plan_seed is not None:
+        row['plan_seed'] = args.plan_seed
     if isinstance(agent, (HierAgent, OracleAgent, ProposerAgent)):
         row.update({f'n_{k}': v for k, v in agent.counts.items()})
     if isinstance(agent, ProposerAgent):
@@ -508,6 +564,12 @@ def main():
         **({'goal_episodes': goal_episodes, 'goal_starts': goal_starts}
            if goal_episodes is not None else {}),
     }, indent=1))
+    if args.trace:
+        np.savez_compressed(
+            out / f'{args.method}_{args.tag or "run"}_s{args.seed}.trace.npz',
+            success=np.asarray(res['episode_successes']).astype(bool),
+            episodes=np.asarray(episodes), starts=np.asarray(starts),
+            eps=eps, frameskip=ll.frameskip, **policy.trace_arrays())
 
 
 if __name__ == '__main__':
