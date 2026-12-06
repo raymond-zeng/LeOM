@@ -39,7 +39,7 @@ PUSHT_SUB_FM="runs/pusht/subgoal_fm_s${SEED}.pt"
 PUSHT_OPT_QRL="runs/pusht/option_pr1_s${SEED}.pt"
 PUSHT_OPT_ANISO_QRL="runs/pusht/option_aniso_pr1_x0p2_s${SEED}.pt"
 PUSHT_OPT_SMDP="runs/pusht/option_fm_smdp_s${SEED}.pt"
-PUSHT_OPT_ANISO_SMDP="runs/pusht/option_aniso_fm_smdp_s${SEED}.pt"
+PUSHT_OPT_ANISO_SMDP="runs/pusht/option_aniso_fm_smdp_x0p2_s${SEED}.pt"
 
 CUBE_CKPT="${CUBE_CKPT:-quentinll/lewm-cube}"
 CUBE_LAT="${CUBE_LAT:-latents/cube.pt}"
