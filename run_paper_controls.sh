@@ -26,6 +26,7 @@ fi
 [ -f .venv/bin/activate ] && source .venv/bin/activate
 
 STAGE="${1:?Usage: $0 <stage>}"
+SUBSTAGE="${2:-all}"
 SEED="${SEED:-0}"
 FLOW_STEPS="${FLOW_STEPS:-8}"
 FLOW_TEMP="${FLOW_TEMP:-1.0}"
@@ -61,9 +62,11 @@ pusht_subgoal_fm)
   ;;
 
 step1_hilbert)
+  OPT_HI="${PUSHT_OPT_ANISO_QRL}"
+  [ -f "$OPT_HI" ] || OPT_HI="$PUSHT_OPT_ANISO_SMDP"
   python -m leom.evaluate \
     --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
-    --method hier --option "$PUSHT_OPT_ANISO_QRL" --cost hilbert --w-dist 4 \
+    --method hier --option "$OPT_HI" --cost hilbert --w-dist 4 \
     --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
     --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
     --p-direct 0.8 --min-hop-dist 5.0 \
@@ -170,6 +173,9 @@ step3_cem_cube)
 
 step3_cross_cube)
   for BUD in 150 250; do
+    if [ "$SUBSTAGE" != "all" ] && [ "$SUBSTAGE" != "$BUD" ]; then
+      continue
+    fi
     BASE=(
       --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS"
       --cross-episode --budget "$BUD" --num-eval 200 --seed "$SEED" --eval-split val
