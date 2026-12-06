@@ -1,0 +1,173 @@
+#!/bin/bash
+#SBATCH --job-name=paper-ctl
+#SBATCH --partition=coc-gpu,ice-gpu
+#SBATCH --qos=coc-ice
+#SBATCH --gres=gpu:1
+#SBATCH --exclude=atl1-1-01-005-17-0,atl1-1-01-005-19-0,atl1-1-02-009-31-0,atl1-1-02-009-32-0,atl1-1-02-009-33-0,atl1-1-02-010-31-0,atl1-1-02-010-32-0,atl1-1-02-010-33-0,atl1-1-02-010-34-0,atl1-1-02-010-35-0,atl1-1-02-010-36-0,atl1-1-02-011-31-0,atl1-1-02-011-32-0,atl1-2-03-021-36-0
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --output=logs/%x-%j.log
+
+# High-leverage paper controls & nogate / CEM baselines (Steps 1-3).
+set -euo pipefail
+cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
+mkdir -p logs runs/pusht
+
+export MUJOCO_GL=egl
+export SDL_VIDEODRIVER=dummy
+export PYTHONUNBUFFERED=1
+
+if command -v module >/dev/null 2>&1; then
+  module load cuda/12.9.1 2>/dev/null || module load cuda/13.0.1 2>/dev/null || true
+fi
+[ -f .venv/bin/activate ] && source .venv/bin/activate
+
+STAGE="${1:?Usage: $0 <stage>}"
+SEED="${SEED:-0}"
+FLOW_STEPS="${FLOW_STEPS:-8}"
+FLOW_TEMP="${FLOW_TEMP:-1.0}"
+GUIDE_EVERY="${GUIDE_EVERY:-2}"
+
+PUSHT_CKPT="${PUSHT_CKPT:-quentinll/lewm-pusht}"
+PUSHT_LAT="${PUSHT_LAT:-latents/pusht.pt}"
+PUSHT_HEADS="runs/pusht/heads_s${SEED}.pt"
+PUSHT_SUB_FM="runs/pusht/subgoal_fm_s${SEED}.pt"
+PUSHT_OPT_QRL="runs/pusht/option_pr1_s${SEED}.pt"
+PUSHT_OPT_ANISO_QRL="runs/pusht/option_aniso_pr1_x0p2_s${SEED}.pt"
+PUSHT_OPT_SMDP="runs/pusht/option_fm_smdp_s${SEED}.pt"
+PUSHT_OPT_ANISO_SMDP="runs/pusht/option_aniso_fm_smdp_s${SEED}.pt"
+
+CUBE_CKPT="${CUBE_CKPT:-quentinll/lewm-cube}"
+CUBE_LAT="${CUBE_LAT:-latents/cube.pt}"
+CUBE_HEADS="runs/cube/heads_s${SEED}.pt"
+
+TWOROOM_CKPT="${TWOROOM_CKPT:-quentinll/lewm-tworooms}"
+TWOROOM_LAT="${TWOROOM_LAT:-latents/tworoom.pt}"
+TWOROOM_HEADS="runs/tworoom/heads_s${SEED}.pt"
+
+export LEOM_RESULTS="${LEOM_RESULTS:-results/paper_controls}"
+mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/tworoom"
+
+case "$STAGE" in
+pusht_subgoal_fm)
+  python -m leom.train_subgoal --task pusht --latents "$PUSHT_LAT" \
+    --kind flow --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --steps 30000 --batch 1024 --out "$PUSHT_SUB_FM" --seed "$SEED"
+  ;;
+
+step1_hilbert)
+  python -m leom.evaluate \
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --method hier --option "$PUSHT_OPT_ANISO_QRL" --cost hilbert --w-dist 4 \
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --p-direct 0.8 --min-hop-dist 5.0 \
+    --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1 \
+    --goal-offset 100 --budget 300 --num-eval 500 --seed "$SEED" --eval-split val \
+    --tag "step1_relearned_fm_hilbert_off100_b300_s${SEED}"
+  ;;
+
+step1_stale_smdp)
+  python -m leom.evaluate \
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --method hier --option "$PUSHT_OPT_SMDP" --cost dH_linear --w-dist 4 \
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --p-direct 0.8 --min-hop-dist 5.0 \
+    --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1 \
+    --goal-offset 100 --budget 300 --num-eval 500 --seed "$SEED" --eval-split val \
+    --tag "step1_stale_smdp_dHlin_off100_b300_s${SEED}"
+  ;;
+
+step1_aniso_smdp)
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --w-dist 4
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --min-hop-dist 5.0
+    --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1
+    --goal-offset 100 --budget 300 --num-eval 500 --seed "$SEED" --eval-split val
+  )
+  python -m leom.evaluate "${BASE[@]}" --p-direct 0.0 \
+    --tag "step1_aniso_smdp_dHlin_nogate_off100_b300_s${SEED}"
+  python -m leom.evaluate "${BASE[@]}" --p-direct 0.8 \
+    --guide-scale 0.5 --guide-every "$GUIDE_EVERY" \
+    --tag "step1_aniso_smdp_dHlin_g0p5_direct0p8_off100_b300_s${SEED}"
+  python -m leom.evaluate "${BASE[@]}" --p-direct 0.0 \
+    --guide-scale 0.5 --guide-every "$GUIDE_EVERY" \
+    --tag "step1_aniso_smdp_dHlin_g0p5_nogate_off100_b300_s${SEED}"
+  ;;
+
+step2_nogate_hilbert)
+  python -m leom.evaluate \
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4 \
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "step2_rel_fm_hilbert_nogate_off150_s${SEED}"
+  ;;
+
+step2_nogate_dh)
+  python -m leom.evaluate \
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --method hier --option "$PUSHT_OPT_QRL" --cost dH --w-dist 4 \
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "step2_rel_fm_dH_nogate_off150_s${SEED}"
+  ;;
+
+step2_nogate_smdp)
+  python -m leom.evaluate \
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --method hier --option "$PUSHT_OPT_SMDP" --cost dH_linear --w-dist 4 \
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "step2_rel_smdp_dHlin_nogate_off150_s${SEED}"
+  ;;
+
+step2_gate_p095)
+  for pair in "50:100" "150:300"; do
+    OFF="${pair%%:*}"; BUD="${pair##*:}"
+    python -m leom.evaluate \
+      --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+      --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4 \
+      --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+      --p-direct 0.95 --min-hop-dist 5.0 \
+      --goal-offset "$OFF" --budget "$BUD" --num-eval 1000 --seed 1 --eval-split val \
+      --tag "step2_rel_fm_hilbert_p095_off${OFF}_s1"
+  done
+  ;;
+
+step3_cem_tworoom)
+  for off in 50 75; do
+    python -m leom.evaluate \
+      --task tworoom --lewm "$TWOROOM_CKPT" --latents "$TWOROOM_LAT" --heads "$TWOROOM_HEADS" \
+      --method cem --cost l2 --cem-horizon 5 \
+      --goal-offset "$off" --budget "$off" --num-eval 500 --seed "$SEED" --eval-split val \
+      --tag "step3_cem_l2_h5_off${off}_b${off}_s${SEED}"
+  done
+  ;;
+
+step3_cem_cube)
+  python -m leom.evaluate \
+    --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS" \
+    --method cem --cost l2 --cem-horizon 5 \
+    --goal-offset 150 --budget 150 --num-eval 100 --seed "$SEED" --eval-split val \
+    --tag "step3_cem_l2_h5_off150_b150_s${SEED}"
+  ;;
+
+*)
+  echo "Unknown STAGE=$STAGE"
+  exit 1
+  ;;
+esac
