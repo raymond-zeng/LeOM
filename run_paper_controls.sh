@@ -43,6 +43,8 @@ PUSHT_OPT_ANISO_SMDP="runs/pusht/option_aniso_fm_smdp_s${SEED}.pt"
 CUBE_CKPT="${CUBE_CKPT:-quentinll/lewm-cube}"
 CUBE_LAT="${CUBE_LAT:-latents/cube.pt}"
 CUBE_HEADS="runs/cube/heads_s${SEED}.pt"
+CUBE_SUB_FM="runs/cube/subgoal_fm_s${SEED}.pt"
+CUBE_OPT_QRL="runs/cube/option_pr1_s${SEED}.pt"
 
 TWOROOM_CKPT="${TWOROOM_CKPT:-quentinll/lewm-tworooms}"
 TWOROOM_LAT="${TWOROOM_LAT:-latents/tworoom.pt}"
@@ -164,6 +166,44 @@ step3_cem_cube)
     --method cem --cost l2 --cem-horizon 5 \
     --goal-offset 150 --budget 150 --num-eval 100 --seed "$SEED" --eval-split val \
     --tag "step3_cem_l2_h5_off150_b150_s${SEED}"
+  ;;
+
+step3_cross_cube)
+  for BUD in 150 250; do
+    BASE=(
+      --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS"
+      --cross-episode --budget "$BUD" --num-eval 200 --seed "$SEED" --eval-split val
+    )
+    python -m leom.evaluate "${BASE[@]}" --method pi --tag "cross_cube_pi_b${BUD}_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" --method proposer --subgoal "$CUBE_SUB_FM" --snap 0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+      --tag "cross_cube_fm_prop_snap0_b${BUD}_s${SEED}"
+    for cost in hilbert dH; do
+      python -m leom.evaluate "${BASE[@]}" \
+        --method hier --option "$CUBE_OPT_QRL" --cost "$cost" --w-dist 4 \
+        --search learned --subgoal "$CUBE_SUB_FM" --snap 0 --mix-bank 0.0 \
+        --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8 \
+        --tag "cross_cube_fm_${cost}_snap0_direct0p8_b${BUD}_s${SEED}"
+    done
+  done
+  ;;
+
+step3_cross_pusht)
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --cross-episode --budget 300 --num-eval 500 --seed "$SEED" --eval-split val
+  )
+  python -m leom.evaluate "${BASE[@]}" --method pi --tag "cross_pusht_pi_b300_s${SEED}"
+  python -m leom.evaluate "${BASE[@]}" --method proposer --subgoal "$PUSHT_SUB_FM" --snap 0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --tag "cross_pusht_fm_prop_snap0_b300_s${SEED}"
+  for cost in hilbert dH; do
+    python -m leom.evaluate "${BASE[@]}" \
+      --method hier --option "$PUSHT_OPT_QRL" --cost "$cost" --w-dist 4 \
+      --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0 \
+      --tag "cross_pusht_fm_${cost}_snap0_nogate_b300_s${SEED}"
+  done
   ;;
 
 *)

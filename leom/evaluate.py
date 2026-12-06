@@ -141,6 +141,67 @@ def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=
     return ep[pick].tolist(), step[pick].tolist()
 
 
+def cross_episode_pairs(dataset, n, seed, split='val', val_frac=0.05, frac=1.0, min_rem=1):
+    """Sample (init, goal) pairs from distinct episodes within the target split."""
+    ep_init, step_init = eval_starts(dataset, n, min_rem, seed, split=split, val_frac=val_frac, frac=frac)
+    names = set(dataset.column_names) | set(getattr(dataset, '_schema_names', ()))
+    col = 'episode_idx' if 'episode_idx' in names else 'ep_idx'
+    ep = np.asarray(dataset.get_col_data(col))
+    step = np.asarray(dataset.get_col_data('step_idx'))
+    ids, inv = np.unique(ep, return_inverse=True)
+    length = np.zeros(len(ids), dtype=int)
+    np.maximum.at(length, inv, step + 1)
+    if split in ('val', 'train'):
+        sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=0)
+        pool_mask = np.isin(ep, list(sp.val if split == 'val' else sp.train))
+    else:
+        pool_mask = np.ones(len(ep), dtype=bool)
+    pool_idx = np.nonzero(pool_mask & (step <= length[inv] - min_rem - 1))[0]
+    if len(np.unique(ep[pool_idx])) < 2:
+        raise ValueError('Need at least 2 episodes in split for --cross-episode')
+
+    rng = np.random.default_rng(seed + 1009)
+    goal_ep, goal_step = [], []
+    for ei in ep_init:
+        cand = pool_idx[ep[pool_idx] != ei]
+        pick = int(cand[rng.integers(len(cand))])
+        goal_ep.append(int(ep[pick]))
+        goal_step.append(int(step[pick]))
+    return ep_init, step_init, goal_ep, goal_step
+
+
+class CrossEpisodeDataset:
+    """Thin dataset wrapper serving 2-frame [init, goal] chunks for World.evaluate."""
+
+    def __init__(self, dataset, ep_init, step_init, ep_goal, step_goal, frameskip=1):
+        self.dataset = dataset
+        self.ep_init = np.asarray(ep_init, dtype=np.int64)
+        self.step_init = np.asarray(step_init, dtype=np.int64)
+        self.ep_goal = np.asarray(ep_goal, dtype=np.int64)
+        self.step_goal = np.asarray(step_goal, dtype=np.int64)
+        self.frameskip = int(frameskip)
+        self.column_names = dataset.column_names
+
+    def load_chunk(self, episodes_idx, start_steps, end_steps):
+        idx = np.asarray(episodes_idx, dtype=np.int64)
+        fs = self.frameskip
+        inits = self.dataset.load_chunk(self.ep_init[idx], self.step_init[idx], self.step_init[idx] + fs)
+        goals = self.dataset.load_chunk(self.ep_goal[idx], self.step_goal[idx], self.step_goal[idx] + fs)
+        out = []
+        for ic, gc in zip(inits, goals):
+            merged = {}
+            for k, v in ic.items():
+                gv = gc[k]
+                if isinstance(v, torch.Tensor):
+                    merged[k] = torch.cat([v[:1], gv[:1]], dim=0)
+                elif isinstance(v, np.ndarray):
+                    merged[k] = np.concatenate([v[:1], gv[:1]], axis=0)
+                else:
+                    merged[k] = v
+            out.append(merged)
+        return out
+
+
 @torch.no_grad()
 def oracle_latents(lowlevel, dataset, episodes, starts, goal_offset):
     chunk = dataset.load_chunk(np.array(episodes), np.array(starts),
@@ -161,6 +222,8 @@ def main():
     ap.add_argument('--method', default='hier', choices=('hier', 'pi', 'cem', 'oracle', 'hops', 'proposer'))
     ap.add_argument('--eval-split', default='val', choices=('val', 'train', 'all'),
                     help="eval episode split: 'val' (strictly held-out), 'train', or 'all'")
+    ap.add_argument('--cross-episode', action='store_true',
+                    help='sample each goal from a different episode in --eval-split than its start')
     ap.add_argument('--hop-timeout', type=int, default=0,
                     help="hop deadline in env steps (0: align with T_max; -1: ceil(pred_tau) + margin)")
     ap.add_argument('--lewm')
@@ -280,8 +343,20 @@ def main():
 
     reset_kw, finetune, agent, bank = {}, None, None, None
     dataset = swm.data.load_dataset(args.dataset or task['dataset'])
-    episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed,
-                                   split=args.eval_split, val_frac=0.05, frac=args.frac)
+    if args.cross_episode:
+        if args.method == 'oracle' or (args.method == 'hier' and args.search == 'demo'):
+            raise SystemExit('--cross-episode is incompatible with --method oracle / --search demo')
+        episodes, starts, goal_episodes, goal_starts = cross_episode_pairs(
+            dataset, args.num_eval, args.seed, split=args.eval_split, val_frac=0.05,
+            frac=args.frac, min_rem=ll.frameskip)
+        eval_ds = CrossEpisodeDataset(dataset, episodes, starts, goal_episodes, goal_starts,
+                                      frameskip=ll.frameskip)
+        eval_eps, eval_starts_arg, eval_offset = list(range(len(episodes))), [0] * len(episodes), 1
+    else:
+        episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed,
+                                       split=args.eval_split, val_frac=0.05, frac=args.frac)
+        goal_episodes, goal_starts = None, None
+        eval_ds, eval_eps, eval_starts_arg, eval_offset = dataset, episodes, starts, args.goal_offset
     if args.method == 'hier':
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
@@ -363,8 +438,8 @@ def main():
     world.set_policy(policy)
 
     t0 = time.time()
-    res = world.evaluate(dataset=dataset, episodes_idx=episodes, start_steps=starts,
-                         goal_offset=args.goal_offset, eval_budget=args.budget,
+    res = world.evaluate(dataset=eval_ds, episodes_idx=eval_eps, start_steps=eval_starts_arg,
+                         goal_offset=eval_offset, eval_budget=args.budget,
                          callables=task['callables'])
     wall = time.time() - t0
 
@@ -387,6 +462,7 @@ def main():
         'bank_rows': len(bank) if (args.method == 'hier' and bank is not None) else 0,
         'ngc_nodes': len(cost.nodes) if hasattr(cost, 'nodes') else 0,
         'eval_split': args.eval_split,
+        'cross_episode': int(args.cross_episode),
     }
     if isinstance(agent, (HierAgent, OracleAgent, ProposerAgent)):
         row.update({f'n_{k}': v for k, v in agent.counts.items()})
@@ -419,6 +495,8 @@ def main():
     (out / f'{args.method}_{args.tag or "run"}_s{args.seed}.json').write_text(json.dumps({
         'row': row, 'episode_successes': np.asarray(res['episode_successes']).astype(int).tolist(),
         'episodes': episodes, 'starts': starts,
+        **({'goal_episodes': goal_episodes, 'goal_starts': goal_starts}
+           if goal_episodes is not None else {}),
     }, indent=1))
 
 
