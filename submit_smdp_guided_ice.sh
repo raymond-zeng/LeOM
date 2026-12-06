@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Submit ICE A/B jobs for Option-Guided Flow Sampling & SMDP Expectile-TD d_H.
-# Usage: ./submit_smdp_guided_ice.sh [guided] [smdp] [controls]   (default: guided smdp)
+# Usage: ./submit_smdp_guided_ice.sh [guided] [smdp] [controls] [om_ablation]   (default: guided smdp)
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p logs
@@ -55,6 +55,15 @@ for m in "${MODES[@]}"; do
       sub ctl-cube        --time=02:00:00 ctl_cube >/dev/null
       sub ctl-pusht-wd    --time=02:00:00 ctl_pusht_std_wdist >/dev/null
       sub ctl-dh-scale    --time=00:20:00 ctl_dh_scale >/dev/null
+      ;;
+    om_ablation)
+      # eval-only, one eval per job (rows batched into one job are what timed out in Batch C)
+      echo "=== Batch D: option-model scoring ablation (eval-only) ==="
+      for off in 150 100; do
+        for arm in landing_nofb landing_wfail0_nofb commanded_wfail_nofb commanded_nofb landing_fb commanded_fb; do
+          sub "om-o${off}-${arm//_/-}" --time=02:00:00 "ctl_om_o${off}_${arm}" >/dev/null
+        done
+      done
       ;;
     *) echo "Unknown mode: $m" >&2; exit 1 ;;
   esac

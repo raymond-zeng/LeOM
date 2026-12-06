@@ -70,6 +70,7 @@ CUBE_OPT_SMDP="runs/cube/option_fm_smdp_s${SEED}.pt"
 
 export LEOM_RESULTS=results/smdp_guided
 [[ "$STAGE" == ctl_* ]] && export LEOM_RESULTS=results/smdp_controls
+[[ "$STAGE" == ctl_om_* ]] && export LEOM_RESULTS="${OM_RESULTS:-results/om_ablation}"
 mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/tworoom"
 
 fmt_g() { echo "${1//./p}"; }
@@ -391,6 +392,50 @@ ctl_pusht_std_wdist)
         --tag "ctl_fm_dH_smdp_wd${wd}_off${OFF}_s${SEED}"
     done
   done
+  ;;
+
+# ---------------------------------------------------------------------------
+# Batch D: what the option model contributes to plan scoring (eval-only)
+#   ctl_om_o<OFF>_<ARM>_<fb|nofb>, one eval per job. Standard PushT, released
+#   checkpoints, FM proposer, snap 0, Hilbert, w_dist 4, direct gate off on every
+#   arm (the planner disables it for commanded* anyway).
+#     landing          full score: tau, -log p, cost from the predicted landing
+#     landing_wfail0   landing without the success term (--w-fail 0)
+#     commanded_wfail  success term kept, cost from the command as if reached
+#     commanded        neither: cost from the command, no success term
+#   nofb is the clean comparison: pi executes every hop, so only the scoring
+#   differs. With the fallback, HierAgent still routes low-p commands to tier-3
+#   search whatever --score is (half the hops in the old snap-8 commanded row).
+#   Scoring only: every arm keeps w_tau * tau and chains later-hop proposals
+#   through the option model's predicted landing.
+# ---------------------------------------------------------------------------
+ctl_om_o*)
+  spec="${STAGE#ctl_om_o}"
+  OFF="${spec%%_*}"; rest="${spec#*_}"
+  FBARM="${rest##*_}"; ARM="${rest%_*}"
+  case "$ARM" in
+    landing)         SC=(--score landing) ;;
+    landing_wfail0)  SC=(--score landing --w-fail 0) ;;
+    commanded_wfail) SC=(--score commanded_wfail) ;;
+    commanded)       SC=(--score commanded) ;;
+    *) echo "Unknown arm '$ARM' in STAGE=$STAGE"; exit 1 ;;
+  esac
+  case "$FBARM" in
+    fb)   FB=() ;;
+    nofb) FB=(--no-fallback) ;;
+    *) echo "Unknown fallback arm '$FBARM' in STAGE=$STAGE"; exit 1 ;;
+  esac
+  [[ "$OFF" =~ ^[0-9]+$ ]] || { echo "Bad offset '$OFF' in STAGE=$STAGE"; exit 1; }
+  python -m leom.evaluate \
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4 \
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --p-direct 0.0 --min-hop-dist 5.0 \
+    "${SC[@]}" ${FB[@]+"${FB[@]}"} \
+    --goal-offset "$OFF" --budget "${BUDGET:-$((2 * OFF))}" --num-eval "${NUM_EVAL:-1000}" \
+    --seed "$SEED" --eval-split val \
+    --tag "ctl_om_fm_hilbert_${ARM}_${FBARM}_off${OFF}_s${SEED}"
   ;;
 
 ctl_dh_scale)
