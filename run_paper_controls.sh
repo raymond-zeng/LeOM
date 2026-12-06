@@ -14,7 +14,7 @@
 # High-leverage paper controls & nogate / CEM baselines (Steps 1-3).
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
-mkdir -p logs runs/pusht
+mkdir -p logs runs/pusht runs/cube runs/tworoom
 
 export MUJOCO_GL=egl
 export SDL_VIDEODRIVER=dummy
@@ -46,10 +46,14 @@ CUBE_LAT="${CUBE_LAT:-latents/cube.pt}"
 CUBE_HEADS="runs/cube/heads_s${SEED}.pt"
 CUBE_SUB_FM="runs/cube/subgoal_fm_s${SEED}.pt"
 CUBE_OPT_QRL="runs/cube/option_pr1_s${SEED}.pt"
+CUBE_OPT_CEM="runs/cube/option_cem_smdp_s${SEED}.pt"
 
 TWOROOM_CKPT="${TWOROOM_CKPT:-quentinll/lewm-tworooms}"
 TWOROOM_LAT="${TWOROOM_LAT:-latents/tworoom.pt}"
 TWOROOM_HEADS="runs/tworoom/heads_s${SEED}.pt"
+TWOROOM_SUB_FM="runs/tworoom/subgoal_fm_s${SEED}.pt"
+TWOROOM_OPT_BC="runs/tworoom/option_pr1_s${SEED}.pt"
+TWOROOM_OPT_CEM="runs/tworoom/option_cem_smdp_s${SEED}.pt"
 
 export LEOM_RESULTS="${LEOM_RESULTS:-results/paper_controls}"
 mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/tworoom"
@@ -209,6 +213,89 @@ step3_cross_pusht)
       --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
       --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0 \
       --tag "cross_pusht_fm_${cost}_snap0_nogate_b300_s${SEED}"
+  done
+  ;;
+
+tworoom_subgoal_fm)
+  python -m leom.train_subgoal --task tworoom --latents "$TWOROOM_LAT" \
+    --kind flow --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --steps 30000 --batch 1024 --out "$TWOROOM_SUB_FM" --seed "$SEED"
+  ;;
+
+tworoom_cem_opt_train)
+  python -m leom.train_option \
+    --task tworoom --lewm "$TWOROOM_CKPT" --latents "$TWOROOM_LAT" --heads "$TWOROOM_HEADS" \
+    --init "$TWOROOM_OPT_BC" --subgoal "$TWOROOM_SUB_FM" \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --controller cem --cem-horizon 4 --cem-samples 32 --cem-iters 2 \
+    --pool 20000 --rounds 5 --steps 2000 --chained-hops 5000 --chain-len 2 \
+    --dH-loss smdp_td --dH-expectile 0.85 --dH-gamma 0.99 --plan-cost dH --mix-bank 0.0 \
+    --out "$TWOROOM_OPT_CEM" --seed "$SEED"
+  ;;
+
+tworoom_cem_swap_eval)
+  for off in 50 75; do
+    if [ "$SUBSTAGE" != "all" ] && [ "$SUBSTAGE" != "$off" ]; then
+      continue
+    fi
+    BASE=(
+      --task tworoom --lewm "$TWOROOM_CKPT" --latents "$TWOROOM_LAT" --heads "$TWOROOM_HEADS"
+      --controller cem --cem-horizon 4 --cem-samples 32 --cem-iters 2
+      --goal-offset "$off" --budget "$off" --num-eval 500 --seed "$SEED" --eval-split val
+    )
+    python -m leom.evaluate "${BASE[@]}" --method pi \
+      --tag "cem_swap_2r_flat_off${off}_b${off}_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" --method proposer --subgoal "$TWOROOM_SUB_FM" --snap 0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+      --tag "cem_swap_2r_fm_prop_off${off}_b${off}_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" \
+      --method hier --option "$TWOROOM_OPT_BC" --cost dH --w-dist 4 \
+      --search learned --subgoal "$TWOROOM_SUB_FM" --snap 0 --mix-bank 0.0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8 \
+      --tag "cem_swap_2r_stale_bc_dH_off${off}_b${off}_s${SEED}"
+    for cost in hilbert dH_linear; do
+      python -m leom.evaluate "${BASE[@]}" \
+        --method hier --option "$TWOROOM_OPT_CEM" --cost "$cost" --w-dist 4 \
+        --search learned --subgoal "$TWOROOM_SUB_FM" --snap 0 --mix-bank 0.0 \
+        --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8 \
+        --tag "cem_swap_2r_adapted_${cost}_off${off}_b${off}_s${SEED}"
+    done
+  done
+  ;;
+
+cube_cem_opt_train)
+  python -m leom.train_option \
+    --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS" \
+    --init "$CUBE_OPT_QRL" --subgoal "$CUBE_SUB_FM" \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --controller cem --cem-horizon 4 --cem-samples 32 --cem-iters 2 \
+    --pool 20000 --rounds 5 --steps 2000 --chained-hops 5000 --chain-len 2 \
+    --dH-loss smdp_td --dH-expectile 0.85 --dH-gamma 0.99 --plan-cost dH --mix-bank 0.0 \
+    --out "$CUBE_OPT_CEM" --seed "$SEED"
+  ;;
+
+cube_cem_swap_eval)
+  BASE=(
+    --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS"
+    --controller cem --cem-horizon 4 --cem-samples 32 --cem-iters 2
+    --goal-offset 150 --budget 150 --num-eval 100 --seed "$SEED" --eval-split val
+  )
+  python -m leom.evaluate "${BASE[@]}" --method pi \
+    --tag "cem_swap_cube_flat_off150_b150_s${SEED}"
+  python -m leom.evaluate "${BASE[@]}" --method proposer --subgoal "$CUBE_SUB_FM" --snap 0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --tag "cem_swap_cube_fm_prop_off150_b150_s${SEED}"
+  python -m leom.evaluate "${BASE[@]}" \
+    --method hier --option "$CUBE_OPT_QRL" --cost dH --w-dist 4 \
+    --search learned --subgoal "$CUBE_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8 \
+    --tag "cem_swap_cube_stale_bc_dH_off150_b150_s${SEED}"
+  for cost in hilbert dH_linear; do
+    python -m leom.evaluate "${BASE[@]}" \
+      --method hier --option "$CUBE_OPT_CEM" --cost "$cost" --w-dist 4 \
+      --search learned --subgoal "$CUBE_SUB_FM" --snap 0 --mix-bank 0.0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8 \
+      --tag "cem_swap_cube_adapted_${cost}_off150_b150_s${SEED}"
   done
   ;;
 

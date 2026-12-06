@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from leom.common import CSVLog, fmt, pick_device, results_dir, seed_all
-from leom.controller import HeadController, ModelCEMController, Weakened
+from leom.controller import HeadController, ModelCEMController, Weakened, make_controller
 from leom.data import LatentBuffer, episode_split
 from leom.distance import make_cost
 from leom.lowlevel import Window, load_lewm
@@ -286,6 +286,8 @@ def main():
     ap.add_argument('--weak-fallback', action='store_true',
                     help='controller swap: tier-3 search acts through the same handicap as pi '
                          '(default: only pi is weakened, the search is not)')
+    ap.add_argument('--controller', default='head', choices=('head', 'cem', 'head+cem'),
+                    help='low-level controller class pi: BC head, short-horizon CEM, or head-initialized CEM')
     ap.add_argument('--cem-horizon', type=int, default=5)
     ap.add_argument('--cem-samples', type=int, default=300)
     ap.add_argument('--cem-iters', type=int, help="default: the task's (LeWM: 30 on PushT, 10 elsewhere)")
@@ -331,7 +333,13 @@ def main():
             and needed_head not in heads):
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
     eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
-    pi = HeadController(heads['controller']) if 'controller' in heads else None
+    if args.controller == 'head':
+        pi = HeadController(heads['controller']) if 'controller' in heads else None
+    else:
+        pi = make_controller(
+            args.controller, ll, heads.get('controller'),
+            samples=args.cem_samples, iters=args.cem_iters or 2, horizon=args.cem_horizon,
+        )
     if pi is not None and (args.weak_cap is not None or args.weak_disable or args.weak_aniso_scale < 1.0):
         dims = [int(d) for d in args.weak_disable.split(',') if d]
         pi = Weakened(pi, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
@@ -386,7 +394,8 @@ def main():
             fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3,
                                           proposal=pi.base, act_filter=pi.apply)
         else:
-            fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3, proposal=pi)
+            fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3,
+                                          proposal=None if args.controller == 'cem' else pi)
         ens = heads.get('ensemble')
         agent = HierAgent(ll, pi, om, planner, fallback,
                           uncertainty=ens.disagreement if ens is not None else None)
@@ -444,7 +453,8 @@ def main():
     wall = time.time() - t0
 
     row = {
-        'method': args.method, 'cost': args.cost if cost else '', 'score': args.score,
+        'method': args.method, 'controller': args.controller, 'cost': args.cost if cost else '',
+        'score': args.score,
         'goal_offset': args.goal_offset, 'budget': args.budget, 'num_eval': args.num_eval,
         'seed': args.seed, 'action_noise': args.action_noise, 'displace': args.displace or '',
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,

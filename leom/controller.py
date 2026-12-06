@@ -53,6 +53,13 @@ class ModelCEMController(Controller):
     @torch.no_grad()
     def plan(self, window: Window, command: torch.Tensor):
         B, A, H, S = window.z.size(0), self.ll.action_dim, self.horizon, self.samples
+        max_b = max(1, 4096 // max(1, S))
+        if B > max_b:
+            return torch.cat(
+                [self.plan(window.select(slice(i, i + max_b)), command[i:i + max_b])
+                 for i in range(0, B, max_b)],
+                dim=0,
+            )
         dev = window.z.device
         mean = torch.zeros(B, H, A, device=dev)
         if self.proposal is not None:
