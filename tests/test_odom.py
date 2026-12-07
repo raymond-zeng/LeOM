@@ -134,3 +134,44 @@ def test_direct_block_is_the_straight_move_to_the_goal_frame():
     assert torch.allclose(capped[~far], owed[~far], atol=1e-4)
     # capped moves keep their direction
     assert torch.allclose(torch.nn.functional.cosine_similarity(capped[far], owed[far]), torch.ones(int(far.sum())), atol=1e-4)
+
+
+def test_near_goal_targets_relabel_inside_the_radius_and_the_check_keeps_useful_data_blocks():
+    from leom.train_heads import near_goal_targets
+
+    # the latent is the agent position itself; raw actions are displacements
+    g = torch.Generator().manual_seed(0)
+    T, fs = 20, 2
+    raw = 0.3 * torch.randn(8 * T, 2, generator=g)
+    ep = torch.arange(8).repeat_interleave(T)
+    pos = torch.cat([torch.cat([torch.zeros(1, 2), r.cumsum(0)[:-1]]) for r in raw.view(8, T, 2)])
+    buf = LatentBuffer(pos, raw, ep, fs, 1, torch.zeros(2), torch.ones(2))
+    cs = raw_cumsum(buf)
+
+    class Exact(LowLevel):  # the true dynamics: an action block moves the latent by its summed actions
+        history_size, latent_dim, action_dim = 1, 2, 2 * fs
+
+        def next(self, window, a_block):
+            return window.last + a_block.view(-1, fs, 2).sum(1)
+
+    rows = buf.sample_rows(512, 2, 1, torch.Generator().manual_seed(1))
+    k = torch.randint(0, 5, (512,), generator=torch.Generator().manual_seed(2))
+    later = buf.future(rows, k)
+    a = buf.blocks(rows)
+    eps = 0.6
+    target, near, relabel = near_goal_targets(buf, cs, rows, later, a, eps, step_max=1e9)
+    assert near.any() and (~near).any() and torch.equal(near, relabel)
+    assert torch.equal(target[~near], a[~near])
+    assert torch.allclose(target[near].view(-1, fs, 2).sum(1), (pos[later] - pos[rows])[near], atol=1e-5)
+
+    cap = 0.1  # a tightly capped straight move falls short of what the data block reaches
+    target, near2, relabel = near_goal_targets(buf, cs, rows, later, a, eps, step_max=cap, lowlevel=Exact())
+    assert torch.equal(near2, near) and (relabel <= near).all()
+    moved = lambda block: block.view(-1, fs, 2).sum(1)
+    data_lands = (pos[rows] + moved(a) - pos[later]).norm(dim=-1)
+    straight_lands = (pos[rows] + moved(direct_blocks(buf, cs, rows, later, cap)) - pos[later]).norm(dim=-1)
+    keep, swap = near & (data_lands < straight_lands - 1e-4), near & (straight_lands < data_lands - 1e-4)
+    assert keep.any() and swap.any()
+    assert not relabel[keep].any() and relabel[swap].all()
+    assert relabel[near & (later == rows)].all()  # at the goal the demonstrator moves on, so the hold wins
+    assert torch.equal(target[~relabel], a[~relabel])

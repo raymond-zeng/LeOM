@@ -6,7 +6,8 @@
 Trains, on cached latents (none of these reach the encoder):
   controller  GoalActionHead pi(a | z, z_g) on hindsight goals 1..K blocks ahead
               (--near-goal direct: inside the arrival radius the target is the
-              straight move to the goal instead of the demonstrator's block)
+              straight move to the goal instead of the demonstrator's block;
+              checked: only where the frozen model says that lands closer)
   qrl         d_psi, directed quasimetric toward data-time shortest paths (rung 4)
   hilbert     Hilbert representation (rung 3)
   idm         contrastive inverse dynamics (probe; encoder-shaping version is
@@ -44,6 +45,27 @@ from leom.tasks import TASKS
 from leom.train_odom import action_step_max, direct_blocks, raw_cumsum
 
 ALL_HEADS = ('controller', 'qrl', 'hilbert', 'idm', 'ensemble')
+
+
+@torch.no_grad()
+def near_goal_targets(buf, cs, rows, later, a, eps, step_max, lowlevel=None):
+    """pi's targets under --near-goal direct / checked: for goals inside the
+    arrival radius, the straight move to the goal (`direct_blocks`) replaces the
+    demonstrator's block `a`. With `lowlevel` (checked) it replaces it only
+    where the frozen model predicts the straight move lands closer to the goal
+    than the demonstrator's block does, so a push the goal still needs is kept.
+    Returns the targets and the rows inside the radius / relabelled."""
+    z, g = buf.z[rows], buf.z[later]
+    near = (g - z).norm(dim=-1) < eps
+    straight = direct_blocks(buf, cs, rows, later, step_max)
+    relabel = near
+    if lowlevel is not None and near.any():
+        i = near.nonzero().squeeze(-1)
+        w = Window.single(z[i], a.size(1))
+        closer = (lowlevel.next(w, straight[i]) - g[i]).norm(dim=-1) < (lowlevel.next(w, a[i]) - g[i]).norm(dim=-1)
+        relabel = near.clone()
+        relabel[i] = closer
+    return torch.where(relabel[:, None], straight, a), near, relabel
 
 
 def build_heads(D, A, names, cfg):
@@ -124,10 +146,12 @@ def main():
     ap.add_argument('--batch', type=int, default=1024)
     ap.add_argument('--lr', type=float, default=3e-4)
     ap.add_argument('--goal-k', type=int, default=16, help='max hindsight offset (blocks) for pi')
-    ap.add_argument('--near-goal', default='data', choices=('data', 'direct'),
+    ap.add_argument('--near-goal', default='data', choices=('data', 'direct', 'checked'),
                     help="pi's target for goals inside the arrival radius: the demonstrator's block (data), or the "
                          'straight move to the goal, the raw actions summed from frame to goal spread over one block '
-                         '(direct: goals from 0 blocks ahead, so pi also learns to hold; assumes displacement actions)')
+                         '(direct: goals from 0 blocks ahead, so pi also learns to hold; assumes displacement actions), '
+                         'or the straight move only where the frozen model predicts it lands closer to the goal than '
+                         "the demonstrator's block (checked)")
     ap.add_argument('--base', help='heads checkpoint: heads in --heads start from its weights, its others are copied to --out')
     ap.add_argument('--qmet', default='iqe', choices=('iqe', 'mrn'))
     ap.add_argument('--ctrl-hidden', type=int, default=1024)
@@ -168,7 +192,7 @@ def main():
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
     hil = HilbertTrainer(heads['hilbert']) if 'hilbert' in heads else None
     eps = buf.default_eps(args.eps_q)
-    direct = args.near_goal == 'direct' and 'controller' in heads
+    direct = args.near_goal != 'data' and 'controller' in heads
     if direct:
         cs, step_max = raw_cumsum(buf), action_step_max(buf)
     out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
@@ -204,9 +228,10 @@ def main():
             later = buf.future(rows, k)
             g, target = buf.z[later], a
             if direct:
-                near = (g - z).norm(dim=-1) < eps
-                target = torch.where(near[:, None], direct_blocks(buf, cs, rows, later, step_max), a)
+                target, near, relabel = near_goal_targets(
+                    buf, cs, rows, later, a, eps, step_max, ll if args.near_goal == 'checked' else None)
                 stats['near_frac'] = near.float().mean().item()
+                stats['relabel_frac'] = relabel.float().mean().item()
             terms['controller'] = (heads['controller'](z, g) - target).pow(2).mean()
         if 'idm' in heads:
             terms['idm'] = heads['idm'].loss(z, z1, a)
