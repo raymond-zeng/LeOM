@@ -110,6 +110,38 @@ step1_aniso_smdp)
     --tag "step1_aniso_smdp_dHlin_g0p5_nogate_off100_b300_s${SEED}"
   ;;
 
+step1_clean_wkfb|step1_clean_nofb)
+  FB_ARGS=()
+  MODE="wkfb"
+  if [ "$STAGE" = "step1_clean_nofb" ]; then
+    FB_ARGS=(--no-fallback)
+    MODE="nofb"
+  fi
+  OPT_HI="${PUSHT_OPT_ANISO_QRL}"
+  [ -f "$OPT_HI" ] || OPT_HI="$PUSHT_OPT_ANISO_SMDP"
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --w-dist 4
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --min-hop-dist 5.0
+    --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1
+    --goal-offset 100 --budget 300 --num-eval 500 --seed "$SEED" --eval-split val
+    "${FB_ARGS[@]}"
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "base" ]; then
+    python -m leom.evaluate "${BASE[@]}" --option "$OPT_HI" --cost hilbert --p-direct 0.8 \
+      --tag "step1_clean_${MODE}_relearned_fm_hilbert_off100_b300_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_SMDP" --cost dH_linear --p-direct 0.8 \
+      --tag "step1_clean_${MODE}_stale_smdp_dHlin_off100_b300_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "smdp" ]; then
+    python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --p-direct 0.8 \
+      --tag "step1_clean_${MODE}_aniso_smdp_dHlin_direct0p8_off100_b300_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --p-direct 0.0 \
+      --tag "step1_clean_${MODE}_aniso_smdp_dHlin_nogate_off100_b300_s${SEED}"
+  fi
+  ;;
+
 step2_nogate_hilbert)
   python -m leom.evaluate \
     --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
