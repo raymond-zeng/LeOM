@@ -42,6 +42,24 @@ from leom.train_option import load_option
 from leom.train_subgoal import load_subgoal
 
 
+def make_fallback(lowlevel, pi, controller='head', no_fallback=False, strong=False):
+    """The hierarchy's tier-3 search and what to call it in the results row.
+
+    A weakened pi stands for a weak actuator, so the search acts through the
+    same handicap: it is seeded by the un-weakened pi and filters every action
+    it rolls out or returns, once. `strong` restores the old behaviour, where
+    only pi was weakened and the search undid the handicap on the hops it took
+    over."""
+    if no_fallback:
+        return None, 'none'
+    kw = dict(horizon=3, samples=64, iters=3)
+    if isinstance(pi, Weakened) and not strong:
+        seed = None if controller == 'cem' else pi.base
+        return ModelCEMController(lowlevel, proposal=seed, act_filter=pi.apply, **kw), 'handicapped'
+    seed = None if controller == 'cem' else pi
+    return ModelCEMController(lowlevel, proposal=seed, **kw), 'unhandicapped' if isinstance(pi, Weakened) else 'search'
+
+
 class LatentPolicy:
     """stable-worldmodel policy: encodes frames, keeps the predictor window,
     asks the agent for one action block every `frameskip` env steps and
@@ -342,8 +360,12 @@ def main():
     ap.add_argument('--p-lo', type=float, default=0.4)
     ap.add_argument('--no-fallback', action='store_true', help='pi only, no tier-3 search')
     ap.add_argument('--weak-fallback', action='store_true',
-                    help='controller swap: tier-3 search acts through the same handicap as pi '
-                         '(default: only pi is weakened, the search is not)')
+                    help='accepted for old scripts; now the default: with a weakened pi the tier-3 search '
+                         'acts through the same handicap')
+    ap.add_argument('--strong-fallback', action='store_true',
+                    help='controller swap: leave the tier-3 search un-handicapped while pi is weakened. Only to '
+                         'reproduce rows from before this was fixed: the search then undoes the handicap on the '
+                         'hops it takes over, which confounds any comparison of option models')
     ap.add_argument('--controller', default='head', choices=('head', 'cem', 'head+cem'),
                     help='low-level controller class pi: BC head, short-horizon CEM, or head-initialized CEM')
     ap.add_argument('--cem-horizon', type=int, default=5)
@@ -455,17 +477,11 @@ def main():
         bank = buf.z if need_bank else None
         planner = CommandPlanner(om, cost, bank, cfg, buffer=buf if need_bank else None, proposer=proposer,
                                  support_cost=make_cost('l2') if args.cost == 'ngc' else None)
-        if args.weak_fallback and not isinstance(pi, Weakened):
-            raise SystemExit('--weak-fallback needs a weakened pi (--weak-cap / --weak-disable / --weak-aniso-*)')
-        if args.no_fallback:
-            fallback = None
-        elif args.weak_fallback:
-            # seeded by the un-weakened pi: the search applies the handicap itself, once
-            fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3,
-                                          proposal=pi.base, act_filter=pi.apply)
-        else:
-            fallback = ModelCEMController(ll, horizon=3, samples=64, iters=3,
-                                          proposal=None if args.controller == 'cem' else pi)
+        if (args.weak_fallback or args.strong_fallback) and not isinstance(pi, Weakened):
+            raise SystemExit('--weak-fallback / --strong-fallback need a weakened pi (--weak-cap / --weak-disable / --weak-aniso-*)')
+        if args.weak_fallback and args.strong_fallback:
+            raise SystemExit('--weak-fallback and --strong-fallback are opposites')
+        fallback, fallback_kind = make_fallback(ll, pi, args.controller, args.no_fallback, args.strong_fallback)
         ens = heads.get('ensemble')
         agent = HierAgent(ll, pi, om, planner, fallback,
                           uncertainty=ens.disagreement if ens is not None else None)
@@ -510,6 +526,8 @@ def main():
         raise SystemExit('--displace is implemented for pusht only')
     finisher = None
     if args.odom:
+        if isinstance(pi, Weakened):
+            raise SystemExit('--odom with a weakened pi: the finisher would act around the handicap')
         odom, ock = load_odom(args.odom, dev)
         finisher = HomingFinisher(odom, buf.action_mean, buf.action_std, ll.frameskip,
                                   args.finish_radius or eps, ock['step_max'],
@@ -554,6 +572,14 @@ def main():
     }
     if args.plan_seed is not None:
         row['plan_seed'] = args.plan_seed
+    if isinstance(pi, Weakened):  # which handicap, and whether the tier-3 search shared it
+        row['handicap'] = ' '.join(
+            ([f'cap{args.weak_cap:g}'] if args.weak_cap is not None else [])
+            + ([f'off{args.weak_disable}'] if args.weak_disable else [])
+            + ([f'aniso{args.weak_aniso_dim}x{args.weak_aniso_scale:g}{"-" if args.weak_aniso_sign < 0 else "+"}']
+               if args.weak_aniso_scale < 1.0 else []))
+    if args.method == 'hier':
+        row['fallback'] = fallback_kind
     if finisher is not None:
         row.update(odom=args.odom, finish_radius=finisher.radius, finish_check=args.finish_check,
                    homing_blocks=policy.homing_blocks)

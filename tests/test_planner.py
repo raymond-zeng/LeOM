@@ -394,3 +394,40 @@ def test_cem_act_filter_throttles_exactly_once():
     again = ModelCEMController(PointLL(), proposal=weak, act_filter=None, **kw)(win, goal)
     assert torch.equal(ref, again)
     assert ref[:, 0].min() < -0.2 * 3.0  # the unfiltered search does escape the handicap
+
+
+def test_fallback_shares_the_handicap_of_a_weakened_pi():
+    """evaluate's tier-3 search: with a weakened pi it acts through the handicap by
+    default; --strong-fallback (rows from before the fix) and an intact pi do not."""
+    from leom.controller import Weakened
+    from leom.evaluate import make_fallback
+    from leom.lowlevel import LowLevel, Window
+
+    class PointLL(LowLevel):
+        history_size, latent_dim, action_dim = 1, 2, 2
+
+        def next(self, window, a_block):
+            return window.last + a_block
+
+    class Left:
+        def __call__(self, window, command):
+            return torch.tensor([[-1.0, 0.5]]).repeat(window.z.size(0), 1)
+
+    weak = Weakened(Left(), frameskip=1, env_action_dim=2, aniso_dim=0, aniso_scale=0.2, aniso_sign=-1)
+    win = Window.single(torch.zeros(8, 2), 2)
+    goal = torch.tensor([[-5.0, 0.0]]).repeat(8, 1)  # only reachable through the throttled direction
+    floor = -0.2 * 3.0 - 1e-6  # a filtered x is never below aniso_scale * a_max
+
+    fb, kind = make_fallback(PointLL(), weak)
+    assert kind == 'handicapped' and fb.proposal is weak.base
+    assert fb(win, goal)[:, 0].min() >= floor
+    fb, kind = make_fallback(PointLL(), weak, controller='cem')  # unseeded search: still filtered
+    assert kind == 'handicapped' and fb.proposal is None
+    assert fb(win, goal)[:, 0].min() >= floor
+
+    fb, kind = make_fallback(PointLL(), weak, strong=True)
+    assert kind == 'unhandicapped' and fb.act_filter is None
+    assert fb(win, goal)[:, 0].min() < floor  # the old default: the search escapes the handicap
+    fb, kind = make_fallback(PointLL(), Left())
+    assert kind == 'search' and fb.act_filter is None
+    assert make_fallback(PointLL(), weak, no_fallback=True) == (None, 'none')
