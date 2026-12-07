@@ -134,8 +134,9 @@ def main():
         print(f'  {100 * v.mean():5.1f}%  {k}')
     flips = [float((S[i] != S[j]).mean()) for i in range(len(S)) for j in range(i + 1, len(S))]
     hist = {int(k): int(v) for k, v in sorted(Counter(count.tolist()).items())}
-    print(f'  pairs of runs disagree on {100 * np.mean(flips):.1f}% of episodes '
-          f'(range {100 * min(flips):.1f}-{100 * max(flips):.1f})')
+    if flips:  # needs two runs
+        print(f'  pairs of runs disagree on {100 * np.mean(flips):.1f}% of episodes '
+              f'(range {100 * min(flips):.1f}-{100 * max(flips):.1f})')
     print(f'  runs solving each episode: {hist}')
     print(f'  never solved {100 * (count == 0).mean():.1f}%, always {100 * (count == len(S)).mean():.1f}%, '
           f'by at least one {100 * (count > 0).mean():.1f}%, mean single run {100 * S.mean():.1f}%')
