@@ -259,6 +259,19 @@ def test_direct_goal_gate_and_no_bank():
     # Gate checks B=2 rows once, then only searches the 1 ungated row (S=4, K=2 -> 2*4*2=16 om rows)
     assert planner.om_rows == 2 + 16
 
+    # --goal-snap with the gate off: only the row inside the arrival radius of its goal commands the goal
+    cfg_snap = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned', snap=0, p_direct=0.0,
+                             goal_snap=True, eps=2.0)
+    planner_snap = CommandPlanner(om, cost, None, cfg_snap, proposer=MockProposer())
+    cmds, pred = planner_snap.plan(z, g)
+    assert planner_snap.last_direct.tolist() == [True, False]
+    assert torch.allclose(cmds[0, 0], g[0]) and not torch.allclose(cmds[1, 0], g[1])
+    # and without it, a gate-off planner never commands the goal directly
+    cfg_off = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned', snap=0, p_direct=0.0, eps=2.0)
+    planner_off = CommandPlanner(om, cost, None, cfg_off, proposer=MockProposer())
+    planner_off.plan(z, g)
+    assert planner_off.last_direct.tolist() == [False, False]
+
     # Blind commanded ablation bypasses the direct gate
     cfg_cmd = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned',
                             snap=0, p_direct=0.8, score='commanded')

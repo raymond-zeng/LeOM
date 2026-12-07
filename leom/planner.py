@@ -52,6 +52,10 @@ class PlannerConfig:
     guide_every: int = 2  # apply option guidance every N Euler steps (final step always unguided)
     guide_clip: float = 1.0  # per-sample RMS clip for option guidance gradient
     p_direct: float = 0.8  # direct-goal gate: command goal directly when om gives p >= p_direct (0: off)
+    # inside the arrival radius of the final goal, command the goal itself instead of
+    # searching for a subgoal next to it: a controller that finishes (holds, places the
+    # agent) can only do so when its command is the goal
+    goal_snap: bool = False
     # execute the plan's hops in order up to its best prefix, replanning only after a
     # timeout, an uncertainty spike or the plan's end (LeWM executes its whole CEM plan
     # the same way); otherwise replan after every hop
@@ -369,11 +373,13 @@ class CommandPlanner:
         c = self.cfg
         self.calls += 1
         B, K, D = z.size(0), c.n_hops, z.size(1)
-        if c.p_direct > 0.0 and not c.score.startswith('commanded'):
+        if (c.p_direct > 0.0 or c.goal_snap) and not c.score.startswith('commanded'):
             out = self.om(z, g)
             self.om_rows += B
             p = torch.sigmoid(out['p_logit'])
-            direct = p >= c.p_direct
+            direct = p >= c.p_direct if c.p_direct > 0.0 else torch.zeros(B, dtype=torch.bool, device=z.device)
+            if c.goal_snap:
+                direct = direct | ((z - g).norm(dim=-1) < c.eps)
             self.last_direct = direct
             self.direct_hops += int(direct.sum())
             if direct.any():

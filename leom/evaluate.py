@@ -340,6 +340,8 @@ def main():
                     help='apply option guidance every N Euler steps')
     ap.add_argument('--guide-clip', type=float, default=PlannerConfig.guide_clip,
                     help='per-sample RMS clip for option guidance gradient')
+    ap.add_argument('--goal-snap', action='store_true',
+                    help='inside the arrival radius of the final goal, command the goal itself (no subgoal search)')
     ap.add_argument('--p-direct', type=float, default=PlannerConfig.p_direct,
                     help='direct-goal gate: command goal directly when om gives p >= p_direct (0: off)')
     ap.add_argument('--min-hop-dist', type=float, default=PlannerConfig.min_hop_dist,
@@ -463,7 +465,7 @@ def main():
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             mix_bank=args.mix_bank, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
                             guide_scale=args.guide_scale, guide_every=args.guide_every, guide_clip=args.guide_clip,
-                            p_direct=args.p_direct, min_hop_dist=args.min_hop_dist,
+                            p_direct=args.p_direct, goal_snap=args.goal_snap, min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             hop_timeout=args.hop_timeout,
@@ -557,6 +559,7 @@ def main():
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
             'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist, 'p_direct': args.p_direct,
+            'goal_snap': int(args.goal_snap),
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
             'subgoal': args.subgoal or '', 'snap': args.snap, 'mix_bank': args.mix_bank,
             'flow_steps': args.flow_steps, 'flow_temp': args.flow_temp,
