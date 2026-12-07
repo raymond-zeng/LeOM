@@ -57,8 +57,8 @@ def test_finisher_overrides_the_block_and_is_traced(small_lewm):
     ll, _ = small_lewm
 
     class Always:  # a finisher that takes every row and pushes right
-        def __call__(self, z, goal, block):
-            return torch.ones_like(block), torch.ones(len(z), dtype=torch.bool)
+        def __call__(self, window, goal, block):
+            return torch.ones_like(block), torch.ones(len(block), dtype=torch.bool)
 
     world = swm.World('swm/PushT-v1', num_envs=2, image_shape=(224, 224), max_episode_steps=12)
     policy = LatentPolicy(ll, FlatAgent(ZeroController()), torch.zeros(2), torch.ones(2), 'cpu',

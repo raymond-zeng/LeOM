@@ -99,7 +99,7 @@ class LatentPolicy:
             with torch.no_grad():
                 self.block = self.agent.act(self.window, self.goal, done=self.done)
                 if self.finisher is not None:
-                    self.block, self.homing = self.finisher(self.window.last, self.goal, self.block)
+                    self.block, self.homing = self.finisher(self.window, self.goal, self.block)
                     self.homing_blocks += int((self.homing.cpu() & ~torch.as_tensor(self.done)).sum())
             if self.trace is not None:
                 self._record()
@@ -369,6 +369,9 @@ def main():
                                    'within --finish-radius of the goal, move the agent the displacement it still owes)')
     ap.add_argument('--finish-radius', type=float,
                     help='latent radius around the goal inside which the finisher acts (default: eps)')
+    ap.add_argument('--finish-check', default='none', choices=('none', 'model'),
+                    help="model: home only where the frozen model predicts the homing block lands closer to "
+                         "the goal than the agent's own block")
     ap.add_argument('--trace', action='store_true',
                     help='save a per-block, per-episode trace next to the episodes JSON (*.trace.npz)')
     ap.add_argument('--tag', default='')
@@ -507,7 +510,8 @@ def main():
     if args.odom:
         odom, ock = load_odom(args.odom, dev)
         finisher = HomingFinisher(odom, buf.action_mean, buf.action_std, ll.frameskip,
-                                  args.finish_radius or eps, ock['step_max'])
+                                  args.finish_radius or eps, ock['step_max'],
+                                  lowlevel=ll if args.finish_check == 'model' else None)
     policy = LatentPolicy(ll, agent, buf.action_mean, buf.action_std, dev, reset_kw,
                           args.action_noise, (int(displace[0]), displace[1]) if displace else None,
                           args.seed, finetune, trace=args.trace, finisher=finisher)
@@ -549,7 +553,8 @@ def main():
     if args.plan_seed is not None:
         row['plan_seed'] = args.plan_seed
     if finisher is not None:
-        row.update(odom=args.odom, finish_radius=finisher.radius, homing_blocks=policy.homing_blocks)
+        row.update(odom=args.odom, finish_radius=finisher.radius, finish_check=args.finish_check,
+                   homing_blocks=policy.homing_blocks)
     if isinstance(agent, (HierAgent, OracleAgent, ProposerAgent)):
         row.update({f'n_{k}': v for k, v in agent.counts.items()})
     if isinstance(agent, ProposerAgent):

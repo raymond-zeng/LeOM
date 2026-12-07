@@ -6,6 +6,7 @@ from torch import nn
 from leom.controller import HomingFinisher
 from leom.data import LatentBuffer
 from leom.heads import OdometryHead
+from leom.lowlevel import LowLevel, Window
 from leom.train_odom import evaluate, raw_cumsum, sample
 
 
@@ -68,9 +69,46 @@ def test_homing_moves_the_owed_displacement_inside_the_radius_only():
                       [0.0, 0.9, 0.0],     # inside, owes (0, -0.9): capped at 0.15 per step
                       [0.01, 0.0, 0.0]])   # inside and already there
     block = torch.full((4, fs * 2), 7.0)
-    out, home = fin(z, goal, block)
+    out, home = fin(Window.single(z, fs * 2), goal, block)
     assert home.tolist() == [True, False, True, False]
     assert torch.equal(out[1], block[1]) and torch.equal(out[3], block[3])
     raw = out.view(4, fs, 2) * std + mean
     assert torch.allclose(raw[0], torch.tensor([-0.1, 0.0]).expand(fs, 2), atol=1e-6)
     assert torch.allclose(raw[2], torch.tensor([0.0, -0.15]).expand(fs, 2), atol=1e-6)
+
+
+class PushOnly(LowLevel):
+    """A model in which the homing block moves the agent's coordinates (the
+    first two latent dims) by its summed raw action, and the controller's block
+    (all 7s) moves the object coordinate (dim 2) by `push` instead."""
+
+    history_size, latent_dim, action_dim = 1, 3, 10
+
+    def __init__(self, mean, std, push):
+        super().__init__()
+        self.mean, self.std, self.push = mean, std, push
+
+    def next(self, window, a_block):
+        z = window.last.clone()
+        keep = (a_block == 7.0).all(-1)
+        raw = a_block.view(-1, 5, 2) * self.std + self.mean
+        z[~keep, :2] += raw.sum(1)[~keep]
+        z[keep, 2] += self.push
+        return z
+
+
+def test_model_check_keeps_the_controller_block_when_it_lands_closer():
+    mean, std, fs = torch.tensor([0.1, -0.2]), torch.tensor([0.5, 2.0]), 5
+    goal = torch.zeros(2, 3)
+    z = torch.tensor([[0.3, 0.0, 0.0],     # object placed: only the agent is off
+                      [0.3, 0.0, 0.8]])    # object still 0.8 away
+    block = torch.full((2, fs * 2), 7.0)   # the controller's block
+    ll = PushOnly(mean, std, push=-0.8)
+    fin = HomingFinisher(FirstTwo(), mean, std, fs, radius=1.0, step_max=0.15, lowlevel=ll)
+    out, home = fin(Window.single(z, fs * 2), goal, block)
+    # row 0: homing ends at the goal, the controller's block pushes the placed object away
+    # row 1: the controller's block removes 0.8 of error, homing only 0.3
+    assert home.tolist() == [True, False]
+    assert torch.equal(out[1], block[1]) and not torch.equal(out[0], block[0])
+    # without the check both rows home
+    assert HomingFinisher(FirstTwo(), mean, std, fs, 1.0, 0.15)(Window.single(z, fs * 2), goal, block)[1].all()
