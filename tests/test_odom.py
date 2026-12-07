@@ -7,7 +7,7 @@ from leom.controller import HomingFinisher
 from leom.data import LatentBuffer
 from leom.heads import OdometryHead
 from leom.lowlevel import LowLevel, Window
-from leom.train_odom import evaluate, raw_cumsum, sample
+from leom.train_odom import action_step_max, direct_blocks, evaluate, raw_cumsum, sample
 
 
 def walk_buffer(n_ep=40, T=30, D=6, fs=2, mean=(0.1, -0.2), std=(0.5, 2.0)):
@@ -112,3 +112,25 @@ def test_model_check_keeps_the_controller_block_when_it_lands_closer():
     assert torch.equal(out[1], block[1]) and not torch.equal(out[0], block[0])
     # without the check both rows home
     assert HomingFinisher(FirstTwo(), mean, std, fs, 1.0, 0.15)(Window.single(z, fs * 2), goal, block)[1].all()
+
+
+def test_direct_block_is_the_straight_move_to_the_goal_frame():
+    buf = walk_buffer()
+    cs, fs = raw_cumsum(buf), buf.frameskip
+    rows = buf.sample_rows(256, 2, 1, torch.Generator().manual_seed(2))
+    later = buf.future(rows, torch.randint(0, 4, (256,), generator=torch.Generator().manual_seed(3)))
+    owed = buf.extras['state'][later] - buf.extras['state'][rows]
+
+    def moved(block):  # what a normalised block moves the agent, in raw units
+        return (block.view(-1, fs, 2) * buf.action_std + buf.action_mean).sum(1)
+
+    free = moved(direct_blocks(buf, cs, rows, later, step_max=1e9))
+    assert torch.allclose(free, owed, atol=1e-4)
+    assert torch.allclose(free[later == rows], torch.zeros(2), atol=1e-5)  # the goal is this frame: hold
+    cap = 0.5 * action_step_max(buf)
+    capped = moved(direct_blocks(buf, cs, rows, later, step_max=cap))
+    far = owed.norm(dim=-1) > fs * cap
+    assert far.any() and torch.allclose(capped[far].norm(dim=-1), torch.full((int(far.sum()),), fs * cap), atol=1e-4)
+    assert torch.allclose(capped[~far], owed[~far], atol=1e-4)
+    # capped moves keep their direction
+    assert torch.allclose(torch.nn.functional.cosine_similarity(capped[far], owed[far]), torch.ones(int(far.sum())), atol=1e-4)

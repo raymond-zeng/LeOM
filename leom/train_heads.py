@@ -5,6 +5,8 @@
 
 Trains, on cached latents (none of these reach the encoder):
   controller  GoalActionHead pi(a | z, z_g) on hindsight goals 1..K blocks ahead
+              (--near-goal direct: inside the arrival radius the target is the
+              straight move to the goal instead of the demonstrator's block)
   qrl         d_psi, directed quasimetric toward data-time shortest paths (rung 4)
   hilbert     Hilbert representation (rung 3)
   idm         contrastive inverse dynamics (probe; encoder-shaping version is
@@ -18,6 +20,9 @@ true rollout error at each horizon.
 At each eval it writes <out>.pt (latest), a kept <out>.step<N>.pt, and
 <out>.state.pt (latest optimizer state, Hilbert target, RNG): rerunning the
 same command resumes from it, or exits if training finished.
+
+--base <heads.pt> retrains only the heads named in --heads: they start from
+that checkpoint's weights, and its other heads are copied into --out unchanged.
 """
 
 import argparse
@@ -36,6 +41,7 @@ from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import Window, load_lewm
 from leom.metrics import anchor_candidates, per_anchor_spearman, spearman
 from leom.tasks import TASKS
+from leom.train_odom import action_step_max, direct_blocks, raw_cumsum
 
 ALL_HEADS = ('controller', 'qrl', 'hilbert', 'idm', 'ensemble')
 
@@ -118,6 +124,11 @@ def main():
     ap.add_argument('--batch', type=int, default=1024)
     ap.add_argument('--lr', type=float, default=3e-4)
     ap.add_argument('--goal-k', type=int, default=16, help='max hindsight offset (blocks) for pi')
+    ap.add_argument('--near-goal', default='data', choices=('data', 'direct'),
+                    help="pi's target for goals inside the arrival radius: the demonstrator's block (data), or the "
+                         'straight move to the goal, the raw actions summed from frame to goal spread over one block '
+                         '(direct: goals from 0 blocks ahead, so pi also learns to hold; assumes displacement actions)')
+    ap.add_argument('--base', help='heads checkpoint: heads in --heads start from its weights, its others are copied to --out')
     ap.add_argument('--qmet', default='iqe', choices=('iqe', 'mrn'))
     ap.add_argument('--ctrl-hidden', type=int, default=1024)
     ap.add_argument('--qrl-margin', type=float, default=200.0)
@@ -137,7 +148,15 @@ def main():
     D, A = buf.latent_dim, buf.block_dim
     names = args.heads.split(',')
     cfg = {'ctrl_hidden': args.ctrl_hidden, 'qmet': args.qmet}
-    heads = {k: m.to(dev) for k, m in build_heads(D, A, names, cfg).items()}
+    base = torch.load(args.base, map_location='cpu', weights_only=False) if args.base else None
+    if base is not None:
+        cfg = base['cfg']  # the copied and the warm-started heads keep their shapes
+    heads = build_heads(D, A, names, cfg)
+    if base is not None:
+        for k in names:
+            if k in base['state']:
+                heads[k].load_state_dict(base['state'][k])
+    heads = {k: m.to(dev) for k, m in heads.items()}
     reg = LossRegistry()
     for k in heads:
         reg.add(k, 1.0, reaches_encoder=False)
@@ -149,6 +168,9 @@ def main():
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
     hil = HilbertTrainer(heads['hilbert']) if 'hilbert' in heads else None
     eps = buf.default_eps(args.eps_q)
+    direct = args.near_goal == 'direct' and 'controller' in heads
+    if direct:
+        cs, step_max = raw_cumsum(buf), action_step_max(buf)
     out = Path(args.out if args.out.endswith('.pt') else f'{args.out}.pt')
     out.parent.mkdir(parents=True, exist_ok=True)
     state_path = out.with_name(f'{out.stem}.state.pt')
@@ -178,9 +200,14 @@ def main():
         z, z1, a = buf.z[rows], buf.z[rows + fs], buf.blocks(rows)
         terms, stats = {}, {}
         if 'controller' in heads:
-            k = torch.randint(1, args.goal_k + 1, (args.batch,), generator=gen).to(dev)
-            g = buf.z[buf.future(rows, k)]
-            terms['controller'] = (heads['controller'](z, g) - a).pow(2).mean()
+            k = torch.randint(0 if direct else 1, args.goal_k + 1, (args.batch,), generator=gen).to(dev)
+            later = buf.future(rows, k)
+            g, target = buf.z[later], a
+            if direct:
+                near = (g - z).norm(dim=-1) < eps
+                target = torch.where(near[:, None], direct_blocks(buf, cs, rows, later, step_max), a)
+                stats['near_frac'] = near.float().mean().item()
+            terms['controller'] = (heads['controller'](z, g) - target).pow(2).mean()
         if 'idm' in heads:
             terms['idm'] = heads['idm'].loss(z, z1, a)
         if 'ensemble' in heads:
@@ -189,8 +216,9 @@ def main():
             terms['hilbert'] = hil.loss(buf, args.batch, gen)
         loss_dual = None
         if 'qrl' in heads:
-            terms['qrl'], loss_dual, stats = data_qrl_step(
+            terms['qrl'], loss_dual, qrl_stats = data_qrl_step(
                 heads['qrl'], dual, buf, args.batch, gen, margin=args.qrl_margin)
+            stats.update(qrl_stats)
         loss = reg.total(terms)
         opt.zero_grad(set_to_none=True)
         dual_opt.zero_grad(set_to_none=True)
@@ -222,10 +250,12 @@ def main():
                     row.update(uncertainty_tracks_error(ll, heads['ensemble'], val, gen=gen))
             print(f'[heads {step}] {fmt(row)}')
             log.write(**row)
+            state = {k: m.state_dict() for k, m in heads.items()}
+            if base is not None:  # the base's other heads ride along unchanged
+                state = {**base['state'], **state}
             ck = {
-                'names': names, 'cfg': cfg, 'latent_dim': D, 'block_dim': A,
-                'state': {k: m.state_dict() for k, m in heads.items()},
-                'eps': eps, 'frameskip': fs, 'args': vars(args),
+                'names': list(state), 'cfg': cfg, 'latent_dim': D, 'block_dim': A,
+                'state': state, 'eps': eps, 'frameskip': fs, 'args': vars(args),
             }
             save_atomic(ck, out)  # latest, read by later stages
             save_atomic(ck, out.with_name(f'{out.stem}.step{step}.pt'))  # kept

@@ -31,6 +31,27 @@ def raw_cumsum(buf):
     return torch.cat([raw.new_zeros(1, raw.size(1)), raw.cumsum(0)])
 
 
+def action_step_max(buf, q: float = 0.99) -> float:
+    """What the data's own actions reach in one env step: a quantile of the
+    raw action norm. Caps the finisher's steps and pi's direct targets."""
+    raw = buf.action * buf.action_std + buf.action_mean
+    if len(raw) >= 2 ** 24:
+        raw = raw[torch.randint(len(raw), (2 ** 20,), device=raw.device)]
+    return raw.norm(dim=-1).quantile(q).item()
+
+
+def direct_blocks(buf, cs, rows, later, step_max):
+    """The straight move from frame `rows` to frame `later` as one normalised
+    action block: the raw actions summed between the two frames, spread evenly
+    over the block's env steps, each step capped at `step_max`. The same frame
+    twice gives a hold. Like psi, it only means something where actions are
+    displacement commands."""
+    step = (cs[later] - cs[rows]).float() / buf.frameskip
+    step = step * (step_max / step.norm(dim=-1, keepdim=True).clamp(min=1e-8)).clamp(max=1.0)
+    a = (step - buf.action_mean) / buf.action_std
+    return a[:, None].expand(-1, buf.frameskip, -1).flatten(1)
+
+
 def sample(buf, cs, B, k_max, gen=None):
     """Latent pairs 1..k_max blocks apart in one episode and the summed raw
     actions between them."""
@@ -107,9 +128,7 @@ def main():
             return
         print(f'[odom] resuming at step {start}')
     # the per-step cap of the finisher: what the data's own actions reach
-    raw = buf.action * buf.action_std + buf.action_mean
-    step_max = raw.norm(dim=-1).quantile(0.99).item() if len(raw) < 2 ** 24 else \
-        raw[torch.randint(len(raw), (2 ** 20,), device=dev)].norm(dim=-1).quantile(0.99).item()
+    step_max = action_step_max(buf)
     log = CSVLog(results_dir(args.task) / f'odom_{run_tag(frac=args.frac, s=args.seed)}.csv')
     print(f'[odom] D={buf.latent_dim} a={buf.action.size(1)} rows={len(buf)} k_max={args.k_max} step_max={step_max:.3f}')
 

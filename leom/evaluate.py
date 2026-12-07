@@ -121,7 +121,9 @@ class LatentPolicy:
         agent chose the block: where the episode is (latent and, on PushT, true
         state error to the goal) and what the hierarchy was doing."""
         z, ag = self.window.last, self.agent
-        row = {'d_goal': (z - self.goal).norm(dim=-1), 'done': torch.as_tensor(self.done.copy())}
+        raw = self.block.view(self.n, self.fs, -1).cpu() * torch.as_tensor(self.std) + torch.as_tensor(self.mean)
+        row = {'d_goal': (z - self.goal).norm(dim=-1), 'done': torch.as_tensor(self.done.copy()),
+               'cmd': raw.sum(1)}  # the block's summed raw actions (PushT: the agent displacement commanded)
         if self.homing is not None:
             row['homing'] = self.homing
         if isinstance(ag, HierAgent):
