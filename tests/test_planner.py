@@ -265,7 +265,7 @@ def test_direct_goal_gate_and_no_bank():
     planner_snap = CommandPlanner(om, cost, None, cfg_snap, proposer=MockProposer())
     cmds, pred = planner_snap.plan(z, g)
     assert planner_snap.last_direct.tolist() == [True, False]
-    assert torch.allclose(cmds[0, 0], g[0]) and not torch.allclose(cmds[1, 0], g[1])
+    assert torch.allclose(cmds[0, 0], g[0]) and pred['k_best'][0].item() == 0
     # and without it, a gate-off planner never commands the goal directly
     cfg_off = PlannerConfig(n_hops=2, samples=4, iters=1, search='learned', snap=0, p_direct=0.0, eps=2.0)
     planner_off = CommandPlanner(om, cost, None, cfg_off, proposer=MockProposer())
