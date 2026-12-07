@@ -50,6 +50,27 @@ def test_trace_records_one_row_per_block(small_lewm):
     assert LatentPolicy(ll, FlatAgent(ZeroController()), torch.zeros(2), torch.ones(2), 'cpu').trace_arrays() == {}
 
 
+def test_finisher_overrides_the_block_and_is_traced(small_lewm):
+    pytest.importorskip('pymunk')
+    import stable_worldmodel as swm
+
+    ll, _ = small_lewm
+
+    class Always:  # a finisher that takes every row and pushes right
+        def __call__(self, z, goal, block):
+            return torch.ones_like(block), torch.ones(len(z), dtype=torch.bool)
+
+    world = swm.World('swm/PushT-v1', num_envs=2, image_shape=(224, 224), max_episode_steps=12)
+    policy = LatentPolicy(ll, FlatAgent(ZeroController()), torch.zeros(2), torch.ones(2), 'cpu',
+                          trace=True, finisher=Always())
+    world.set_policy(policy)
+    world.evaluate(episodes=2, seed=0)
+    tr = policy.trace_arrays()
+    assert tr['homing'].shape == tr['d_goal'].shape and tr['homing'].all()
+    assert (policy.raw == 1.0).all()  # the finisher's block is what reaches the env
+    assert 0 < policy.homing_blocks <= tr['homing'].size
+
+
 def test_displace_moves_block():
     pytest.importorskip('pymunk')
     import gymnasium as gym

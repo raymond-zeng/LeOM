@@ -1,0 +1,76 @@
+"""The odometry head and the homing finisher that uses it."""
+
+import torch
+from torch import nn
+
+from leom.controller import HomingFinisher
+from leom.data import LatentBuffer
+from leom.heads import OdometryHead
+from leom.train_odom import evaluate, raw_cumsum, sample
+
+
+def walk_buffer(n_ep=40, T=30, D=6, fs=2, mean=(0.1, -0.2), std=(0.5, 2.0)):
+    """Episodes of an agent whose position is the running sum of its raw
+    actions; the latent is a fixed nonlinear view of that position."""
+    g = torch.Generator().manual_seed(0)
+    mix = torch.randn(2, D, generator=g)
+    zs, acts, eps, pos_all = [], [], [], []
+    for ep in range(n_ep):
+        raw = 0.3 * torch.randn(T, 2, generator=g)
+        pos = torch.cat([torch.zeros(1, 2), raw.cumsum(0)[:-1]]) + torch.randn(1, 2, generator=g)
+        zs.append(torch.tanh(0.3 * pos @ mix))
+        acts.append(raw)
+        eps.append(torch.full((T,), ep, dtype=torch.int32))
+        pos_all.append(pos)
+    return LatentBuffer(torch.cat(zs), torch.cat(acts), torch.cat(eps), fs, 1,
+                        torch.tensor(mean), torch.tensor(std), extras={'state': torch.cat(pos_all)})
+
+
+def test_cumsum_gives_raw_displacement_between_rows():
+    buf = walk_buffer()
+    cs = raw_cumsum(buf)
+    z0, z1, disp, rows, later = sample(buf, cs, 256, 4, torch.Generator().manual_seed(1))
+    # the buffer stores z-scored actions; the targets are in raw units and equal the true displacement
+    moved = buf.extras['state'][later] - buf.extras['state'][rows]
+    assert torch.allclose(disp, moved, atol=1e-4)
+    assert (buf.episode[rows] == buf.episode[later]).all() and (later > rows).all()
+
+
+def test_odometry_head_learns_displacement_from_latents_and_actions():
+    torch.manual_seed(0)
+    buf = walk_buffer()
+    cs, gen = raw_cumsum(buf), torch.Generator().manual_seed(0)
+    head = OdometryHead(buf.latent_dim, 2, hidden=128, depth=2)
+    opt = torch.optim.Adam(head.parameters(), lr=3e-3)
+    for _ in range(600):
+        z0, z1, disp, _, _ = sample(buf, cs, 256, 4, gen)
+        loss = head.loss(z0, z1, disp)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    row = evaluate(head.eval(), buf, cs, 4, gen, n=2048)
+    assert row['err'] < 0.25 * row['err_zero']
+    # the state column is only read for this report: psi's displacement is the agent's, one unit per unit
+    assert row['agent_r2'] > 0.9 and abs(row['px_per_unit'] - 1.0) < 0.15
+
+
+class FirstTwo(nn.Module):
+    def forward(self, z):
+        return z[:, :2]
+
+
+def test_homing_moves_the_owed_displacement_inside_the_radius_only():
+    mean, std, fs = torch.tensor([0.1, -0.2]), torch.tensor([0.5, 2.0]), 5
+    fin = HomingFinisher(FirstTwo(), mean, std, fs, radius=1.0, step_max=0.15, tol=0.05)
+    goal = torch.zeros(4, 3)
+    z = torch.tensor([[0.5, 0.0, 0.0],     # inside, owes (-0.5, 0): 0.1 per step
+                      [3.0, 0.0, 0.0],     # outside the radius
+                      [0.0, 0.9, 0.0],     # inside, owes (0, -0.9): capped at 0.15 per step
+                      [0.01, 0.0, 0.0]])   # inside and already there
+    block = torch.full((4, fs * 2), 7.0)
+    out, home = fin(z, goal, block)
+    assert home.tolist() == [True, False, True, False]
+    assert torch.equal(out[1], block[1]) and torch.equal(out[3], block[3])
+    raw = out.view(4, fs, 2) * std + mean
+    assert torch.allclose(raw[0], torch.tensor([-0.1, 0.0]).expand(fs, 2), atol=1e-6)
+    assert torch.allclose(raw[2], torch.tensor([0.0, -0.15]).expand(fs, 2), atol=1e-6)

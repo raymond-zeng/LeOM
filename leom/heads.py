@@ -139,6 +139,29 @@ class GoalActionHead(nn.Module):
         return self.a_max * torch.tanh(a / self.a_max)
 
 
+class OdometryHead(nn.Module):
+    """psi(z): coordinates in which the agent's own displacement is the sum of
+    the actions it took, psi(z_later) - psi(z) = sum of the raw env actions in
+    between. Trained from latents and actions alone (no state labels), so it
+    only means something where actions are displacement commands; the fit on
+    held-out episodes says whether they are (PushT: one action unit moves the
+    agent about 39 px per env step, R^2 0.98). psi is defined up to a constant,
+    which cancels in the only way it is used: psi(goal) - psi(z), the agent
+    displacement still owed (`controller.HomingFinisher`)."""
+
+    def __init__(self, latent_dim: int, action_dim: int, hidden: int = 512, depth: int = 3):
+        super().__init__()
+        self.latent_dim, self.action_dim, self.hidden, self.depth = latent_dim, action_dim, hidden, depth
+        self.net = mlp(latent_dim, hidden, action_dim, depth)
+
+    def forward(self, z):
+        return self.net(z)
+
+    def loss(self, z0, z1, disp):
+        """disp (B, a): summed raw actions from the frame of z0 to that of z1."""
+        return F.smooth_l1_loss(self(z1) - self(z0), disp)
+
+
 class SubgoalHead(nn.Module):
     """Learned subgoal proposer: the latent k blocks ahead on the way from z to
     goal g, trained like pi on hindsight goals from the same trajectory. It

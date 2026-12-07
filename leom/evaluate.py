@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from leom.common import CSVLog, fmt, pick_device, results_dir, seed_all
-from leom.controller import HeadController, ModelCEMController, Weakened, make_controller
+from leom.controller import HeadController, HomingFinisher, ModelCEMController, Weakened, make_controller
 from leom.data import LatentBuffer, episode_split
 from leom.distance import make_cost
 from leom.lowlevel import Window, load_lewm
@@ -37,6 +37,7 @@ from leom.planner import CommandPlanner, FlatAgent, HierAgent, OracleAgent, Prop
 from leom.stage2 import finetune_on_real_hops
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
+from leom.train_odom import load_odom
 from leom.train_option import load_option
 from leom.train_subgoal import load_subgoal
 
@@ -50,7 +51,7 @@ class LatentPolicy:
 
     def __init__(self, lowlevel, agent, action_mean, action_std, device,
                  reset_kw=None, action_noise=0.0, displace=None, seed=0,
-                 finetune=None, trace=False):
+                 finetune=None, trace=False, finisher=None):
         self.ll, self.agent, self.dev = lowlevel, agent, device
         self.mean, self.std = action_mean.cpu().numpy(), action_std.cpu().numpy()
         self.fs = lowlevel.frameskip
@@ -59,6 +60,9 @@ class LatentPolicy:
         self.displace = displace
         self.rng = np.random.default_rng(seed)
         self.finetune = finetune
+        self.finisher = finisher  # HomingFinisher: overrides the agent's block near the goal
+        self.homing = None  # (n,) rows the finisher took over this block
+        self.homing_blocks = 0
         self.trace = {} if trace else None  # --trace: per-block, per-env lists, see _record
         self.encoded = 0
         self.env = None
@@ -94,6 +98,9 @@ class LatentPolicy:
         if self.t % self.fs == 0:
             with torch.no_grad():
                 self.block = self.agent.act(self.window, self.goal, done=self.done)
+                if self.finisher is not None:
+                    self.block, self.homing = self.finisher(self.window.last, self.goal, self.block)
+                    self.homing_blocks += int((self.homing.cpu() & ~torch.as_tensor(self.done)).sum())
             if self.trace is not None:
                 self._record()
             raw = self.block.view(n, self.fs, a_dim).cpu().numpy() * self.std + self.mean
@@ -115,6 +122,8 @@ class LatentPolicy:
         state error to the goal) and what the hierarchy was doing."""
         z, ag = self.window.last, self.agent
         row = {'d_goal': (z - self.goal).norm(dim=-1), 'done': torch.as_tensor(self.done.copy())}
+        if self.homing is not None:
+            row['homing'] = self.homing
         if isinstance(ag, HierAgent):
             row.update(
                 d_cmd=(z - ag.cmd).norm(dim=-1), d_cmd_goal=(ag.cmd - self.goal).norm(dim=-1),
@@ -356,6 +365,10 @@ def main():
     ap.add_argument('--plan-seed', type=int,
                     help="reseed the agent's random draws (proposals, search) just before the rollout; "
                          '--seed still picks the episodes and data split, so runs stay paired')
+    ap.add_argument('--odom', help='train_odom checkpoint: turns on the homing finisher (once the latent is '
+                                   'within --finish-radius of the goal, move the agent the displacement it still owes)')
+    ap.add_argument('--finish-radius', type=float,
+                    help='latent radius around the goal inside which the finisher acts (default: eps)')
     ap.add_argument('--trace', action='store_true',
                     help='save a per-block, per-episode trace next to the episodes JSON (*.trace.npz)')
     ap.add_argument('--tag', default='')
@@ -490,9 +503,14 @@ def main():
     displace = tuple(float(x) for x in args.displace.split(':')) if args.displace else None
     if displace and task['displace'] != 'pusht':
         raise SystemExit('--displace is implemented for pusht only')
+    finisher = None
+    if args.odom:
+        odom, ock = load_odom(args.odom, dev)
+        finisher = HomingFinisher(odom, buf.action_mean, buf.action_std, ll.frameskip,
+                                  args.finish_radius or eps, ock['step_max'])
     policy = LatentPolicy(ll, agent, buf.action_mean, buf.action_std, dev, reset_kw,
                           args.action_noise, (int(displace[0]), displace[1]) if displace else None,
-                          args.seed, finetune, trace=args.trace)
+                          args.seed, finetune, trace=args.trace, finisher=finisher)
     world = swm.World(task['env_name'], num_envs=args.num_eval, image_shape=(224, 224),
                       max_episode_steps=2 * args.budget, **task['env_kwargs'])
     policy.set_world(world)
@@ -530,6 +548,8 @@ def main():
     }
     if args.plan_seed is not None:
         row['plan_seed'] = args.plan_seed
+    if finisher is not None:
+        row.update(odom=args.odom, finish_radius=finisher.radius, homing_blocks=policy.homing_blocks)
     if isinstance(agent, (HierAgent, OracleAgent, ProposerAgent)):
         row.update({f'n_{k}': v for k, v in agent.counts.items()})
     if isinstance(agent, ProposerAgent):

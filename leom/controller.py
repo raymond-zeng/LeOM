@@ -137,6 +137,38 @@ class Weakened(Controller):
         return a.flatten(1)
 
 
+class HomingFinisher:
+    """The last stretch: once the latent is within `radius` of the goal, move
+    the agent itself the displacement it still owes.
+
+    The arrival radius is coarse next to a task's success test. On PushT 35-70%
+    of failed episodes had the block inside the tolerance while the agent was
+    not at its own goal position, which barely moves the latent. `odom`
+    (`heads.OdometryHead`) reads that displacement in raw action units, and the
+    block returned here spreads it over the block's env steps, capped at
+    `step_max` per step. Rows outside the radius, or already within `tol` of
+    the goal's agent position, keep the block they came with.
+    """
+
+    def __init__(self, odom, action_mean, action_std, frameskip: int, radius: float,
+                 step_max: float, tol: float = 0.05):
+        self.odom = odom
+        self.mean, self.std = action_mean, action_std
+        self.fs, self.radius, self.step_max, self.tol = frameskip, radius, step_max, tol
+
+    @torch.no_grad()
+    def __call__(self, z: torch.Tensor, goal: torch.Tensor, block: torch.Tensor):
+        """(B, D) latent and goal, (B, A) normalised action block -> the block
+        with homing rows replaced, and the (B,) mask of those rows."""
+        owed = self.odom(goal) - self.odom(z)  # raw action units
+        dist = owed.norm(dim=-1)
+        home = ((z - goal).norm(dim=-1) < self.radius) & (dist > self.tol)
+        step = owed / self.fs
+        step = step * (self.step_max / step.norm(dim=-1, keepdim=True).clamp(min=1e-8)).clamp(max=1.0)
+        a = ((step - self.mean.to(step)) / self.std.to(step))[:, None].expand(-1, self.fs, -1).flatten(1)
+        return torch.where(home[:, None], a.to(block.dtype), block), home
+
+
 def make_controller(kind: str, lowlevel: LowLevel, head=None, **kw) -> Controller:
     if kind == 'head':
         return HeadController(head)
