@@ -182,7 +182,7 @@ step3_cross_cube)
     fi
     BASE=(
       --task cube --lewm "$CUBE_CKPT" --latents "$CUBE_LAT" --heads "$CUBE_HEADS"
-      --cross-episode --budget "$BUD" --num-eval 200 --seed "$SEED" --eval-split val
+      --cross-episode --budget "$BUD" --num-eval 100 --seed "$SEED" --eval-split val
     )
     python -m leom.evaluate "${BASE[@]}" --method pi --tag "cross_cube_pi_b${BUD}_s${SEED}"
     python -m leom.evaluate "${BASE[@]}" --method proposer --subgoal "$CUBE_SUB_FM" --snap 0 \
