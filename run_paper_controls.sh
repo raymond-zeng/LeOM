@@ -140,6 +140,32 @@ step1_clean_wkfb|step1_clean_nofb)
     python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --p-direct 0.0 \
       --tag "step1_clean_${MODE}_aniso_smdp_dHlin_nogate_off100_b300_s${SEED}"
   fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "guided" ]; then
+    python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --p-direct 0.8 \
+      --guide-scale 0.5 --guide-every "$GUIDE_EVERY" \
+      --tag "step1_clean_${MODE}_aniso_smdp_dHlin_g0p5_direct0p8_off100_b300_s${SEED}"
+    python -m leom.evaluate "${BASE[@]}" --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --p-direct 0.0 \
+      --guide-scale 0.5 --guide-every "$GUIDE_EVERY" \
+      --tag "step1_clean_${MODE}_aniso_smdp_dHlin_g0p5_nogate_off100_b300_s${SEED}"
+  fi
+  ;;
+
+step1_dh_scale)
+  PYTHONPATH=. python scripts/diag_dh_scale.py --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" --seed "$SEED" \
+    --option "qrl=$PUSHT_OPT_QRL" --option "smdp=$PUSHT_OPT_SMDP" \
+    --option "aniso_smdp=$PUSHT_OPT_ANISO_SMDP" \
+    --out "$LEOM_RESULTS/pusht/dh_scale_s${SEED}.json"
+  for wd in 0.5 1.0; do
+    wd_tag="wd${wd/./p}"
+    python -m leom.evaluate \
+      --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+      --method hier --option "$PUSHT_OPT_ANISO_SMDP" --cost dH_linear --w-dist "$wd" \
+      --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.8 --min-hop-dist 5.0 \
+      --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1 \
+      --goal-offset 100 --budget 300 --num-eval 500 --seed "$SEED" --eval-split val \
+      --no-fallback --tag "step1_clean_nofb_aniso_smdp_dHlin_${wd_tag}_direct0p8_off100_b300_s${SEED}"
+  done
   ;;
 
 step2_nogate_hilbert)
