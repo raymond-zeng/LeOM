@@ -357,6 +357,70 @@ cube_cem_swap_eval)
   done
   ;;
 
+beam_pusht_150)
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4
+    --search beam --beam-width 16 --beam-branch 16 --n-hops 4
+    --subgoal "$PUSHT_SUB_FM" --snap 0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "nobank" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.0 \
+      --tag "beam_rel_fm_hilbert_w16_b16_k4_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "commit" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.0 --commit \
+      --tag "beam_rel_fm_hilbert_w16_b16_k4_commit_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "stitch" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.5 --local-bank-k 128 \
+      --tag "beam_rel_fm_hilbert_w16_b16_k4_mix0p5_nogate_off150_s${SEED}"
+  fi
+  ;;
+
+beam_cross_pusht)
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --cross-episode --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4
+    --search beam --beam-width 16 --beam-branch 16 --n-hops 5
+    --subgoal "$PUSHT_SUB_FM" --snap 0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --budget 300 --num-eval 500 --seed "$SEED" --eval-split val
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "nobank" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.0 \
+      --tag "beam_cross_pusht_hilbert_w16_b16_k5_nogate_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "mix0p5" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.5 --local-bank-k 128 \
+      --tag "beam_cross_pusht_hilbert_w16_b16_k5_mix0p5_nogate_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "mix0p8" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.8 --local-bank-k 128 \
+      --tag "beam_cross_pusht_hilbert_w16_b16_k5_mix0p8_nogate_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "commit" ]; then
+    python -m leom.evaluate "${BASE[@]}" --mix-bank 0.5 --local-bank-k 128 --commit \
+      --tag "beam_cross_pusht_hilbert_w16_b16_k5_mix0p5_commit_nogate_s${SEED}"
+  fi
+  ;;
+
+beam_pusht_scratch_150)
+  BASE=(
+    --task pusht --lewm "runs/pusht_scratch/lewm" --latents "latents/pusht_scratch.pt"
+    --heads "runs/pusht_scratch/heads_s${SEED}.pt"
+    --method hier --option "runs/pusht_scratch/option_pr1_s${SEED}.pt" --cost hilbert --w-dist 4
+    --search beam --beam-width 16 --beam-branch 16 --n-hops 4
+    --subgoal "runs/pusht_scratch/subgoal_fm_s${SEED}.pt" --snap 0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val
+  )
+  python -m leom.evaluate "${BASE[@]}" --mix-bank 0.0 \
+    --tag "beam_scratch_fm_hilbert_w16_b16_k4_nogate_off150_s${SEED}"
+  ;;
+
 *)
   echo "Unknown STAGE=$STAGE"
   exit 1

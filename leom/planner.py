@@ -44,8 +44,11 @@ class PlannerConfig:
     # | 'demo' (diagnostic: only the episode's demonstration latents, see plan_demo)
     # | 'learned' (a SubgoalHead proposes each hop, see plan_learned)
     search: str = 'unconstrained'
-    snap: int = 0  # 'learned': snap proposals to one of their n nearest bank latents (0: raw, no bank)
-    mix_bank: float = 0.0  # 'learned': fraction of candidate sequences sampled from _support bank
+    snap: int = 0  # 'learned' | 'beam': snap proposals to one of their n nearest bank latents (0: raw, no bank)
+    mix_bank: float = 0.0  # 'learned' | 'beam': fraction of candidate commands drawn from bank support
+    beam_width: int = 16  # 'beam': surviving frontier states per hop
+    beam_branch: int = 16  # 'beam': candidate commands expanded per frontier state
+    local_bank_k: int = 128  # 'beam': local reachable bank pool per frontier state when mix_bank > 0
     flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
     flow_temp: float = 0.0  # override FlowMatchingSubgoalHead sampling temp (0: model default)
     guide_scale: float = 0.0  # option-guided flow sampling step scale (0: off)
@@ -116,6 +119,59 @@ class CommandPlanner:
             parts.append(self.extra(z, g))
         return torch.cat(parts, 1)
 
+    def _local_support(self, zk, gg, nodes, n_pick):
+        """Local reachable bank candidates near `zk`, ranked toward `gg`."""
+        c = self.cfg
+        N, M_bank = zk.size(0), nodes.size(0)
+        L = min(c.local_bank_k, M_bank)
+        d2 = torch.cdist(zk, nodes)  # (N, M_bank)
+        if c.min_hop_dist > 0.0:
+            far_enough = d2 >= c.min_hop_dist
+            has_any = far_enough.any(dim=-1, keepdim=True)
+            d2 = torch.where(has_any & ~far_enough, float('inf'), d2)
+        near_idx = d2.topk(L, dim=-1, largest=False).indices  # (N, L)
+        cand = nodes[near_idx]  # (N, L, D)
+        if not hasattr(self.support_cost, 'graph'):
+            zz = zk[:, None].expand(N, L, -1).reshape(N * L, -1)
+            cc = cand.reshape(N * L, -1)
+            ge = gg[:, None].expand(N, L, -1).reshape(N * L, -1)
+            sc = (self.support_cost(zz, cc) + self.support_cost(cc, ge)).view(N, L)
+            pool = max(n_pick, min(L, max(L // 2, n_pick * 2)))
+            top = sc.topk(pool, dim=-1, largest=False).indices
+            cand = cand.gather(1, top[..., None].expand(-1, -1, cand.size(-1)))
+        pick = torch.randint(cand.size(1), (N, n_pick), device=zk.device)
+        return cand.gather(1, pick[..., None].expand(-1, -1, cand.size(-1)))
+
+    def _step_score(self, z_start, ck, out, gg, run):
+        """One-hop running score accumulation + terminal total cost, shared across planners."""
+        c = self.cfg
+        p = torch.sigmoid(out['p_logit'])
+        if c.min_hop_dist > 0.0:
+            dist_hop = torch.linalg.norm(ck - z_start, dim=-1)
+            dist_goal = torch.linalg.norm(gg - z_start, dim=-1)
+            too_short = (dist_hop < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
+            run = run + torch.where(too_short, 1e4, 0.0)
+        run = run + c.w_tau * out['tau']
+        if c.score == 'landing':
+            run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
+            zk = out['landing']
+            total = run + c.w_dist * self.cost(zk, gg)
+        elif c.score == 'progress':
+            v_curr = self.cost(z_start, gg)
+            v_land = self.cost(out['landing'], gg)
+            expected_dist = p * v_land + (1.0 - p) * v_curr
+            zk = out['landing']
+            penalty = c.w_fail * (c.p_min - p).clamp(min=0.0) if c.p_min > 0.0 else 0.0
+            total = run + c.w_dist * expected_dist + penalty
+        elif c.score == 'commanded_wfail':
+            run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
+            zk = ck
+            total = run + c.w_dist * self.cost(zk, gg)
+        else:
+            zk = ck
+            total = run + c.w_dist * self.cost(zk, gg)
+        return run, total, zk, p
+
     def evaluate(self, z, g, cmds):
         """cmds (B, S, K, D) -> total cost (B, S) and per-hop predictions."""
         c = self.cfg
@@ -128,40 +184,9 @@ class CommandPlanner:
         taus, ps, lands = [], [], []
         for k in range(K):
             ck = cmds[:, :, k].reshape(B * S, D)
-            z_start = zk
-            if c.min_hop_dist > 0.0:
-                dist_hop = torch.linalg.norm(ck - z_start, dim=-1)
-                dist_goal = torch.linalg.norm(gg - z_start, dim=-1)
-                too_short = (dist_hop < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
-                run = run + torch.where(too_short, 1e4, 0.0)
             out = self.om(zk, ck)
             self.om_rows += B * S
-            p = torch.sigmoid(out['p_logit'])
-            run = run + c.w_tau * out['tau']
-            if c.score == 'landing':
-                run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
-                zk = out['landing']
-                total = run + c.w_dist * self.cost(zk, gg)
-            elif c.score == 'progress':
-                # Expected-progress utility:
-                # U(c) = p * (V(zk, g) - V(landing, g)) - w_tau * tau - penalty(p < p_min)
-                # Minimizing expected remaining distance:
-                # E[V] = p * V(landing, g) + (1 - p) * V(zk, g)
-                v_curr = self.cost(zk, gg)
-                v_land = self.cost(out['landing'], gg)
-                expected_dist = p * v_land + (1.0 - p) * v_curr
-                zk = out['landing']
-                penalty = torch.zeros_like(p)
-                if c.p_min > 0.0:
-                    penalty = c.w_fail * (c.p_min - p).clamp(min=0.0)
-                total = run + c.w_dist * expected_dist + penalty
-            elif c.score == 'commanded_wfail':
-                run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
-                zk = ck
-                total = run + c.w_dist * self.cost(zk, gg)
-            else:
-                zk = ck
-                total = run + c.w_dist * self.cost(zk, gg)
+            run, total, zk, p = self._step_score(zk, ck, out, gg, run)
             k_best = torch.where(total < best, torch.full_like(k_best, k), k_best)
             best = torch.minimum(best, total)
             taus.append(out['tau'])
@@ -334,6 +359,178 @@ class CommandPlanner:
         return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
 
     @torch.no_grad()
+    def plan_beam(self, z, g):
+        """Multi-hop option-space beam search over FM and/or local stitching bank proposals.
+
+        Expands top-W frontier states by M candidates per hop in batched option-model passes,
+        avoids duplicate evaluation rollouts, and returns the lowest-cost best prefix <= n_hops.
+        """
+        c = self.cfg
+        B, D, K = z.size(0), z.size(1), c.n_hops
+        W, M = max(1, c.beam_width), max(1, c.beam_branch)
+        max_b = max(1, 16384 // max(1, W * M))
+        if B > max_b:
+            chunks = [self.plan_beam(z[i:i + max_b], g[i:i + max_b]) for i in range(0, B, max_b)]
+            cmds = torch.cat([ch[0] for ch in chunks], 0)
+            pred = {k: torch.cat([ch[1][k] for ch in chunks], 0) for k in chunks[0][1]}
+            return cmds, pred
+
+        if c.mix_bank < 1.0 and self.proposer is None:
+            raise ValueError('search=beam with mix_bank < 1.0 requires a proposer')
+        nodes = None
+        if c.snap > 0 or c.mix_bank > 0.0:
+            if self.bank is None:
+                raise ValueError('snap > 0 or mix_bank > 0 requires a latent bank')
+            nodes = self.bank[torch.randint(len(self.bank), (min(c.bank_sample, len(self.bank)),), device=z.device)]
+
+        use_guidance = (
+            isinstance(self.proposer, FlowMatchingSubgoalHead)
+            and c.guide_scale > 0.0
+            and not c.score.startswith('commanded')
+        )
+        diff_cost = not hasattr(self.cost, 'graph')
+
+        def _guide_energy(cz, cc, cg):
+            out = self.om(cz, cc)
+            self.om_rows += len(cz)
+            p = torch.sigmoid(out['p_logit'])
+            if c.score == 'progress':
+                e = c.w_tau * out['tau']
+                if diff_cost:
+                    e = e + c.w_dist * (p * self.cost(out['landing'], cg) + (1.0 - p) * self.cost(cz, cg))
+                if c.p_min > 0.0:
+                    e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
+                return e
+            e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4))
+            if diff_cost:
+                e = e + c.w_dist * self.cost(out['landing'], cg)
+            return e
+
+        def _propose_k(cur_z, cur_g, n_prop):
+            N = cur_z.size(0)
+            if n_prop <= 0:
+                return cur_z.new_empty(N, 0, D)
+            zf = cur_z[:, None].expand(N, n_prop, D).reshape(N * n_prop, D)
+            gf = cur_g[:, None].expand(N, n_prop, D).reshape(N * n_prop, D)
+            k = (torch.arange(n_prop, device=z.device).repeat(N) % self.proposer.k_max) + 1
+            if isinstance(self.proposer, FlowMatchingSubgoalHead):
+                if use_guidance:
+                    cp = self.proposer.sample_guided(
+                        zf, gf, k, _guide_energy,
+                        guide_scale=c.guide_scale, guide_every=c.guide_every,
+                        guide_clip=c.guide_clip,
+                        steps=c.flow_steps or None, temp=c.flow_temp or None,
+                    )
+                else:
+                    cp = self.proposer.sample(
+                        zf, gf, k, steps=c.flow_steps or None, temp=c.flow_temp or None,
+                    )
+            else:
+                cp = self.proposer(zf, gf, k)
+            if c.snap > 0:
+                cp = snap_to(cp, nodes, c.snap)
+            if c.min_hop_dist > 0.0:
+                dist_goal = torch.linalg.norm(gf - zf, dim=-1)
+                for _retry in range(2):
+                    too_short = (torch.linalg.norm(cp - zf, dim=-1) < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
+                    if not too_short.any():
+                        break
+                    kr = torch.randint(1, self.proposer.k_max + 1, (int(too_short.sum()),), device=z.device)
+                    if isinstance(self.proposer, FlowMatchingSubgoalHead):
+                        rep = self.proposer.sample(
+                            zf[too_short], gf[too_short], kr,
+                            steps=c.flow_steps or None, temp=c.flow_temp or None,
+                        )
+                    else:
+                        rep = self.proposer(zf[too_short], gf[too_short], kr)
+                    if c.snap > 0:
+                        rep = snap_to(rep, nodes, c.snap)
+                    cp[too_short] = rep
+            return cp.view(N, n_prop, D)
+
+        n_rest = max(0, M - 1)
+        n_mix = min(n_rest, max(0, int(round(n_rest * c.mix_bank)))) if c.mix_bank > 0.0 else 0
+        n_prop = n_rest - n_mix
+
+        # Beam state: (B, cur_w, ...)
+        cur_w = 1
+        zk = z[:, None]  # (B, 1, D)
+        run = torch.zeros(B, 1, device=z.device)
+        cmds_hist = z.new_empty(B, 1, 0, D)
+        lands_hist = z.new_empty(B, 1, 0, D)
+        taus_hist = z.new_empty(B, 1, 0)
+        ps_hist = z.new_empty(B, 1, 0)
+
+        best_total = torch.full((B,), float('inf'), device=z.device)
+        best_cmds = g[:, None].expand(B, K, D).clone()
+        best_lands = g[:, None].expand(B, K, D).clone()
+        best_taus = z.new_zeros(B, K)
+        best_ps = z.new_zeros(B, K)
+        best_k = torch.zeros(B, dtype=torch.long, device=z.device)
+        ar = torch.arange(B, device=z.device)
+
+        for d in range(K):
+            zf = zk.reshape(B * cur_w, D)
+            gf = g[:, None].expand(B, cur_w, D).reshape(B * cur_w, D)
+            parts = [gf[:, None]]  # candidate 0: command goal g directly
+            if n_prop > 0:
+                parts.append(_propose_k(zf, gf, n_prop))
+            if n_mix > 0:
+                parts.append(self._local_support(zf, gf, nodes, n_mix))
+            ck = torch.cat(parts, dim=1)  # (B * cur_w, M, D)
+
+            ck_flat = ck.reshape(B * cur_w * M, D)
+            z_exp = zf[:, None].expand(B * cur_w, M, D).reshape(B * cur_w * M, D)
+            g_exp = gf[:, None].expand(B * cur_w, M, D).reshape(B * cur_w * M, D)
+            run_exp = run.reshape(B * cur_w, 1).expand(B * cur_w, M).reshape(B * cur_w * M)
+
+            out = self.om(z_exp, ck_flat)
+            self.om_rows += B * cur_w * M
+            new_run, total, new_z, p = self._step_score(z_exp, ck_flat, out, g_exp, run_exp)
+
+            C = cur_w * M
+            total_b = total.view(B, C)
+            new_run_b = new_run.view(B, C)
+            new_z_b = new_z.view(B, C, D)
+            ck_b = ck.view(B, C, D)
+            tau_b = out['tau'].view(B, C)
+            p_b = p.view(B, C)
+
+            # Parent index for each candidate c in 0..C-1 is c // M
+            parent_idx = torch.arange(C, device=z.device) // M
+            cmds_cand = torch.cat([cmds_hist[:, parent_idx], ck_b[:, :, None]], dim=2)  # (B, C, d+1, D)
+            lands_cand = torch.cat([lands_hist[:, parent_idx], new_z_b[:, :, None]], dim=2)
+            taus_cand = torch.cat([taus_hist[:, parent_idx], tau_b[:, :, None]], dim=2)
+            ps_cand = torch.cat([ps_hist[:, parent_idx], p_b[:, :, None]], dim=2)
+
+            cand_min, cand_idx = total_b.min(dim=1)
+            improved = cand_min < best_total
+            if improved.any():
+                ii = torch.nonzero(improved).squeeze(-1)
+                wi = cand_idx[ii]
+                best_total[ii] = cand_min[ii]
+                best_k[ii] = d
+                best_cmds[ii, :d + 1] = cmds_cand[ii, wi]
+                best_lands[ii, :d + 1] = lands_cand[ii, wi]
+                best_taus[ii, :d + 1] = taus_cand[ii, wi]
+                best_ps[ii, :d + 1] = ps_cand[ii, wi]
+                if d + 1 < K:
+                    best_cmds[ii, d + 1:] = g[ii, None, :]
+
+            if d < K - 1:
+                next_w = min(W, C)
+                top_idx = total_b.topk(next_w, dim=1, largest=False).indices  # (B, next_w)
+                zk = new_z_b.gather(1, top_idx[..., None].expand(-1, -1, D))
+                run = new_run_b.gather(1, top_idx)
+                cmds_hist = cmds_cand.gather(1, top_idx[..., None, None].expand(-1, -1, d + 1, D))
+                lands_hist = lands_cand.gather(1, top_idx[..., None, None].expand(-1, -1, d + 1, D))
+                taus_hist = taus_cand.gather(1, top_idx[..., None].expand(-1, -1, d + 1))
+                ps_hist = ps_cand.gather(1, top_idx[..., None].expand(-1, -1, d + 1))
+                cur_w = next_w
+
+        return best_cmds, {'tau': best_taus, 'p': best_ps, 'landing': best_lands, 'k_best': best_k}
+
+    @torch.no_grad()
     def _search(self, z, g, demo=None):
         c = self.cfg
         if c.search == 'restricted':
@@ -342,6 +539,8 @@ class CommandPlanner:
             return self.plan_demo(z, g, demo)
         if c.search == 'learned':
             return self.plan_learned(z, g)
+        if c.search == 'beam':
+            return self.plan_beam(z, g)
         if self.bank is None or self.std is None:
             raise ValueError(f'search={c.search!r} requires a latent bank')
         B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops

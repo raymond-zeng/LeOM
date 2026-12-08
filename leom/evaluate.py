@@ -321,10 +321,17 @@ def main():
     ap.add_argument('--p-min', type=float, default=PlannerConfig.p_min,
                     help='reachability constraint for --score progress (0: unconstrained)')
     ap.add_argument('--search', default='unconstrained',
-                    choices=('unconstrained', 'restricted', 'demo', 'learned'),
+                    choices=('unconstrained', 'restricted', 'demo', 'learned', 'beam'),
                     help='restricted: commands from dataset continuations only (Phase 2 gate partner); '
                          "demo: only this episode's demonstration latents (diagnostic); "
-                         'learned: proposals from --subgoal')
+                         'learned: open-loop proposals from --subgoal; '
+                         'beam: multi-hop option-space beam search over --subgoal / local stitching bank')
+    ap.add_argument('--beam-width', type=int, default=PlannerConfig.beam_width,
+                    help='search=beam: number of frontier states kept per hop')
+    ap.add_argument('--beam-branch', type=int, default=PlannerConfig.beam_branch,
+                    help='search=beam: candidate subgoals expanded per frontier state')
+    ap.add_argument('--local-bank-k', type=int, default=PlannerConfig.local_bank_k,
+                    help='search=beam: local reachable bank neighborhood size when mix-bank > 0')
     ap.add_argument('--subgoal', help='train_subgoal checkpoint, for --search learned')
     ap.add_argument('--snap', type=int, default=PlannerConfig.snap,
                     help='learned: snap proposals to one of their n nearest bank latents (0: raw, no bank)')
@@ -463,18 +470,19 @@ def main():
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
-                            mix_bank=args.mix_bank, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
+                            mix_bank=args.mix_bank, beam_width=args.beam_width, beam_branch=args.beam_branch,
+                            local_bank_k=args.local_bank_k, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
                             guide_scale=args.guide_scale, guide_every=args.guide_every, guide_clip=args.guide_clip,
                             p_direct=args.p_direct, goal_snap=args.goal_snap, min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
                             T_max=ocfg['T_max'], eps=eps, margin=args.margin,
                             hop_timeout=args.hop_timeout,
                             u_max=ocfg.get('u_max', float('inf')))
-        if args.search == 'learned' and args.mix_bank < 1.0 and not args.subgoal:
-            raise SystemExit('--search learned needs --subgoal (train it with leom.train_subgoal)')
+        if args.search in ('learned', 'beam') and args.mix_bank < 1.0 and not args.subgoal:
+            raise SystemExit(f'--search {args.search} needs --subgoal (train it with leom.train_subgoal)')
         proposer = load_subgoal(args.subgoal, dev) if args.subgoal else None
         need_bank = (args.search in ('unconstrained', 'restricted')
-                     or (args.search == 'learned' and (args.snap > 0 or args.mix_bank > 0.0))
+                     or (args.search in ('learned', 'beam') and (args.snap > 0 or args.mix_bank > 0.0))
                      or args.cost == 'ngc')
         bank = buf.z if need_bank else None
         planner = CommandPlanner(om, cost, bank, cfg, buffer=buf if need_bank else None, proposer=proposer,
@@ -562,6 +570,8 @@ def main():
             'goal_snap': int(args.goal_snap),
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,
             'subgoal': args.subgoal or '', 'snap': args.snap, 'mix_bank': args.mix_bank,
+            'beam_width': args.beam_width if args.search == 'beam' else '',
+            'beam_branch': args.beam_branch if args.search == 'beam' else '',
             'flow_steps': args.flow_steps, 'flow_temp': args.flow_temp,
             'guide_scale': args.guide_scale, 'guide_every': args.guide_every}
            if args.method == 'hier' else {}),
