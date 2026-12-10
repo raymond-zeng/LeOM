@@ -92,3 +92,29 @@ def test_beam_search_prefix_stopping_and_chunking():
     # g=(2,0) is directly reachable in 1 hop -> k_best == 0 and cmd_0 == g
     assert (pred['k_best'] == 0).all()
     assert torch.allclose(cmds[:, 0], g)
+
+
+def test_beam_diversity_and_hysteresis():
+    om = _DetourOM()
+    cost = lambda a, b: (a - b).norm(dim=-1)
+    fm = FlowMatchingSubgoalHead(latent_dim=2, k_max=4, hidden=32, depth=2, n_steps=2)
+
+    # _select_beam must separate clusters by >= min_div when alternatives exist
+    total_b = torch.tensor([[1.0, 1.1, 1.2, 2.0, 2.1, 3.0]])
+    land_b = torch.tensor([[[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [5.0, 0.0], [5.1, 0.0], [10.0, 0.0]]])
+    picks = CommandPlanner._select_beam(total_b, land_b, W=3, min_div=1.0)
+    assert picks.tolist() == [[0, 3, 5]]
+
+    # With large replan_hyst, plan_beam preserves `prev` when fresh draws don't beat it by margin
+    cfg = PlannerConfig(
+        n_hops=3, search='beam', beam_width=4, beam_branch=4, beam_root=8,
+        beam_div=0.5, replan_hyst=100.0, p_direct=0.0,
+    )
+    pl = CommandPlanner(om, cost, None, cfg, proposer=fm)
+    z = torch.zeros(2, 2)
+    g = torch.tensor([[8.0, 0.0], [8.0, 0.0]])
+    prev = torch.tensor([[[0.0, 4.0], [8.0, 4.0], [8.0, 0.0]],
+                         [[0.0, 4.0], [8.0, 4.0], [8.0, 0.0]]])
+    cmds, _ = pl.plan(z, g, prev=prev)
+    assert torch.allclose(cmds[:, 0], prev[:, 0])
+

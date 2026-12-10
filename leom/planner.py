@@ -48,6 +48,9 @@ class PlannerConfig:
     mix_bank: float = 0.0  # 'learned' | 'beam': fraction of candidate commands drawn from bank support
     beam_width: int = 16  # 'beam': surviving frontier states per hop
     beam_branch: int = 16  # 'beam': candidate commands expanded per frontier state
+    beam_root: int = 128  # 'beam': depth-0 candidate fan-out before pruning to beam_width (0: use beam_branch)
+    beam_div: float = 0.0  # 'beam': minimum latent separation between kept frontier landings (0: off)
+    replan_hyst: float = 0.0  # MPC hysteresis: keep shifted previous plan if within this margin of fresh plan
     local_bank_k: int = 128  # 'beam': local reachable bank pool per frontier state when mix_bank > 0
     flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
     flow_temp: float = 0.0  # override FlowMatchingSubgoalHead sampling temp (0: model default)
@@ -136,7 +139,7 @@ class CommandPlanner:
             cc = cand.reshape(N * L, -1)
             ge = gg[:, None].expand(N, L, -1).reshape(N * L, -1)
             sc = (self.support_cost(zz, cc) + self.support_cost(cc, ge)).view(N, L)
-            pool = max(n_pick, min(L, max(L // 2, n_pick * 2)))
+            pool = min(L, max(1, max(L // 2, n_pick * 2)))
             top = sc.topk(pool, dim=-1, largest=False).indices
             cand = cand.gather(1, top[..., None].expand(-1, -1, cand.size(-1)))
         pick = torch.randint(cand.size(1), (N, n_pick), device=zk.device)
@@ -358,19 +361,49 @@ class CommandPlanner:
         ar = torch.arange(B, device=z.device)
         return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
 
+    @staticmethod
+    def _select_beam(total_b: torch.Tensor, land_b: torch.Tensor, W: int, min_div: float) -> torch.Tensor:
+        """Pick up to W lowest-cost indices, enforcing greedy latent separation >= min_div when possible."""
+        B, C = total_b.shape
+        next_w = min(W, C)
+        if min_div <= 0.0 or next_w == C:
+            return total_b.topk(next_w, dim=1, largest=False).indices
+        order = total_b.argsort(dim=1)
+        sorted_land = land_b.gather(1, order[..., None].expand(-1, -1, land_b.size(-1)))
+        avail = torch.ones(B, C, dtype=torch.bool, device=total_b.device)
+        picks = []
+        for step in range(next_w):
+            # True entries map to 1.0, False to 0.0; argmax returns the first True (lowest cost).
+            best = avail.to(torch.int8).argmax(dim=1)
+            picks.append(order.gather(1, best[:, None])[:, 0])
+            avail.scatter_(1, best[:, None], False)
+            if step == next_w - 1:
+                break
+            chosen_l = sorted_land.gather(1, best[:, None, None].expand(-1, 1, land_b.size(-1)))
+            too_close = (sorted_land - chosen_l).norm(dim=-1) < min_div
+            cand_avail = avail & ~too_close
+            keep_mask = cand_avail.sum(dim=1, keepdim=True) >= (next_w - step - 1)
+            avail = torch.where(keep_mask, cand_avail, avail)
+        return torch.stack(picks, dim=1)
+
     @torch.no_grad()
-    def plan_beam(self, z, g):
+    def plan_beam(self, z, g, prev=None):
         """Multi-hop option-space beam search over FM and/or local stitching bank proposals.
 
-        Expands top-W frontier states by M candidates per hop in batched option-model passes,
-        avoids duplicate evaluation rollouts, and returns the lowest-cost best prefix <= n_hops.
+        Expands M0 = max(M, beam_root) candidates at depth 0, then top-W diverse frontier states
+        by M candidates per hop in single batched option-model passes. Optionally seeds depth 0
+        with shifted previous-plan commands `prev` (B, K, D) and applies replanning hysteresis.
         """
         c = self.cfg
         B, D, K = z.size(0), z.size(1), c.n_hops
         W, M = max(1, c.beam_width), max(1, c.beam_branch)
-        max_b = max(1, 16384 // max(1, W * M))
+        M0 = max(M, c.beam_root) if c.beam_root > 0 else M
+        max_b = max(1, 16384 // max(1, max(M0, W * M)))
         if B > max_b:
-            chunks = [self.plan_beam(z[i:i + max_b], g[i:i + max_b]) for i in range(0, B, max_b)]
+            chunks = [
+                self.plan_beam(z[i:i + max_b], g[i:i + max_b], None if prev is None else prev[i:i + max_b])
+                for i in range(0, B, max_b)
+            ]
             cmds = torch.cat([ch[0] for ch in chunks], 0)
             pred = {k: torch.cat([ch[1][k] for ch in chunks], 0) for k in chunks[0][1]}
             return cmds, pred
@@ -448,10 +481,6 @@ class CommandPlanner:
                     cp[too_short] = rep
             return cp.view(N, n_prop, D)
 
-        n_rest = max(0, M - 1)
-        n_mix = min(n_rest, max(0, int(round(n_rest * c.mix_bank)))) if c.mix_bank > 0.0 else 0
-        n_prop = n_rest - n_mix
-
         # Beam state: (B, cur_w, ...)
         cur_w = 1
         zk = z[:, None]  # (B, 1, D)
@@ -467,28 +496,48 @@ class CommandPlanner:
         best_taus = z.new_zeros(B, K)
         best_ps = z.new_zeros(B, K)
         best_k = torch.zeros(B, dtype=torch.long, device=z.device)
-        ar = torch.arange(B, device=z.device)
+
+        # Evaluate shifted previous plan from the true closed-loop state `z` so warm-starting
+        # keeps closed-loop safety while suppressing noisy replanning flip-flops.
+        prev_total = prev_pred = still_prev = None
+        if prev is not None:
+            prev_cost, prev_pred = self.evaluate(z, g, prev[:, None])
+            prev_total = prev_cost[:, 0]
+            best_total = prev_total.clone()
+            best_cmds = prev.clone()
+            best_lands = prev_pred['landing'][:, 0].clone()
+            best_taus = prev_pred['tau'][:, 0].clone()
+            best_ps = prev_pred['p'][:, 0].clone()
+            best_k = prev_pred['k_best'][:, 0].clone()
+            still_prev = torch.ones(B, dtype=torch.bool, device=z.device)
 
         for d in range(K):
+            branch_d = M0 if d == 0 else M
+            n_rest = max(0, branch_d - (2 if (d == 0 and prev is not None) else 1))
+            n_mix = min(n_rest, max(0, int(round(n_rest * c.mix_bank)))) if c.mix_bank > 0.0 else 0
+            n_prop = n_rest - n_mix
+
             zf = zk.reshape(B * cur_w, D)
             gf = g[:, None].expand(B, cur_w, D).reshape(B * cur_w, D)
             parts = [gf[:, None]]  # candidate 0: command goal g directly
+            if d == 0 and prev is not None:
+                parts.append(prev[:, 0:1])  # candidate 1: warm-start next hop from previous plan
             if n_prop > 0:
                 parts.append(_propose_k(zf, gf, n_prop))
             if n_mix > 0:
                 parts.append(self._local_support(zf, gf, nodes, n_mix))
-            ck = torch.cat(parts, dim=1)  # (B * cur_w, M, D)
+            ck = torch.cat(parts, dim=1)  # (B * cur_w, branch_d, D)
 
-            ck_flat = ck.reshape(B * cur_w * M, D)
-            z_exp = zf[:, None].expand(B * cur_w, M, D).reshape(B * cur_w * M, D)
-            g_exp = gf[:, None].expand(B * cur_w, M, D).reshape(B * cur_w * M, D)
-            run_exp = run.reshape(B * cur_w, 1).expand(B * cur_w, M).reshape(B * cur_w * M)
+            ck_flat = ck.reshape(B * cur_w * branch_d, D)
+            z_exp = zf[:, None].expand(B * cur_w, branch_d, D).reshape(B * cur_w * branch_d, D)
+            g_exp = gf[:, None].expand(B * cur_w, branch_d, D).reshape(B * cur_w * branch_d, D)
+            run_exp = run.reshape(B * cur_w, 1).expand(B * cur_w, branch_d).reshape(B * cur_w * branch_d)
 
             out = self.om(z_exp, ck_flat)
-            self.om_rows += B * cur_w * M
+            self.om_rows += B * cur_w * branch_d
             new_run, total, new_z, p = self._step_score(z_exp, ck_flat, out, g_exp, run_exp)
 
-            C = cur_w * M
+            C = cur_w * branch_d
             total_b = total.view(B, C)
             new_run_b = new_run.view(B, C)
             new_z_b = new_z.view(B, C, D)
@@ -496,18 +545,24 @@ class CommandPlanner:
             tau_b = out['tau'].view(B, C)
             p_b = p.view(B, C)
 
-            # Parent index for each candidate c in 0..C-1 is c // M
-            parent_idx = torch.arange(C, device=z.device) // M
+            # Parent index for each candidate c in 0..C-1 is c // branch_d
+            parent_idx = torch.arange(C, device=z.device) // branch_d
             cmds_cand = torch.cat([cmds_hist[:, parent_idx], ck_b[:, :, None]], dim=2)  # (B, C, d+1, D)
             lands_cand = torch.cat([lands_hist[:, parent_idx], new_z_b[:, :, None]], dim=2)
             taus_cand = torch.cat([taus_hist[:, parent_idx], tau_b[:, :, None]], dim=2)
             ps_cand = torch.cat([ps_hist[:, parent_idx], p_b[:, :, None]], dim=2)
 
             cand_min, cand_idx = total_b.min(dim=1)
-            improved = cand_min < best_total
+            if still_prev is not None:
+                cur_margin = torch.where(still_prev, c.replan_hyst, 0.0)
+                improved = cand_min < (best_total - cur_margin)
+            else:
+                improved = cand_min < best_total
             if improved.any():
                 ii = torch.nonzero(improved).squeeze(-1)
                 wi = cand_idx[ii]
+                if still_prev is not None:
+                    still_prev[ii] = False
                 best_total[ii] = cand_min[ii]
                 best_k[ii] = d
                 best_cmds[ii, :d + 1] = cmds_cand[ii, wi]
@@ -519,7 +574,7 @@ class CommandPlanner:
 
             if d < K - 1:
                 next_w = min(W, C)
-                top_idx = total_b.topk(next_w, dim=1, largest=False).indices  # (B, next_w)
+                top_idx = self._select_beam(total_b, new_z_b, next_w, c.beam_div)  # (B, next_w)
                 zk = new_z_b.gather(1, top_idx[..., None].expand(-1, -1, D))
                 run = new_run_b.gather(1, top_idx)
                 cmds_hist = cmds_cand.gather(1, top_idx[..., None, None].expand(-1, -1, d + 1, D))
@@ -531,7 +586,7 @@ class CommandPlanner:
         return best_cmds, {'tau': best_taus, 'p': best_ps, 'landing': best_lands, 'k_best': best_k}
 
     @torch.no_grad()
-    def _search(self, z, g, demo=None):
+    def _search(self, z, g, demo=None, prev=None):
         c = self.cfg
         if c.search == 'restricted':
             return self.plan_restricted(z, g)
@@ -540,7 +595,7 @@ class CommandPlanner:
         if c.search == 'learned':
             return self.plan_learned(z, g)
         if c.search == 'beam':
-            return self.plan_beam(z, g)
+            return self.plan_beam(z, g, prev=prev)
         if self.bank is None or self.std is None:
             raise ValueError(f'search={c.search!r} requires a latent bank')
         B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops
@@ -568,7 +623,7 @@ class CommandPlanner:
         return cmds[ar, b], best_pred
 
     @torch.no_grad()
-    def plan(self, z, g, demo=None):
+    def plan(self, z, g, demo=None, prev=None):
         c = self.cfg
         self.calls += 1
         B, K, D = z.size(0), c.n_hops, z.size(1)
@@ -592,14 +647,15 @@ class CommandPlanner:
                 if direct.all():
                     return cmds, pred
                 sub_demo = None if demo is None else demo[~direct]
-                sub_cmds, sub_pred = self._search(z[~direct], g[~direct], sub_demo)
+                sub_prev = None if prev is None else prev[~direct]
+                sub_cmds, sub_pred = self._search(z[~direct], g[~direct], sub_demo, sub_prev)
                 cmds[~direct] = sub_cmds
                 for k in pred:
                     pred[k][~direct] = sub_pred[k]
                 return cmds, pred
         else:
             self.last_direct = torch.zeros(B, dtype=torch.bool, device=z.device)
-        return self._search(z, g, demo)
+        return self._search(z, g, demo, prev)
 
 
 class HierAgent:
@@ -636,6 +692,8 @@ class HierAgent:
         self.plan = None  # cfg.commit: the current plan's commands and predictions, per env
         self.plan_next = f(B, dtype=torch.long)
         self.plan_len = f(B, dtype=torch.long)
+        self.prev_tail = None  # shifted previous-plan continuation for closed-loop MPC warm-starting
+        self.has_prev = f(B, dtype=torch.bool)
         self.counts = {k: 0 for k in (
             'plans', 'hops', 'direct', 'committed', 'tier_certified', 'tier_imagined', 'tier_search',
             'arrived', 'timeout', 'surprise', 'uncertain')}
@@ -727,10 +785,28 @@ class HierAgent:
             need &= ~done_t
         if need.any():
             idx = torch.nonzero(need).squeeze(-1)
+            prev_sub = None
+            if self.prev_tail is not None and c.search == 'beam' and self.has_prev[idx].any():
+                if self.has_prev[idx].all():
+                    prev_sub = self.prev_tail[idx]
+                else:
+                    prev_sub = torch.where(
+                        self.has_prev[idx, None, None],
+                        self.prev_tail[idx],
+                        goal[idx, None, :].expand(-1, c.n_hops, -1),
+                    )
             cmds, pred = self.planner.plan(z[idx], goal[idx],
-                                           None if self.demo is None else self.demo[idx])
+                                           None if self.demo is None else self.demo[idx],
+                                           prev=prev_sub)
             self.counts['plans'] += 1
             self.counts['hops'] += len(idx)
+            if c.search == 'beam':
+                if self.prev_tail is None:
+                    self.prev_tail = cmds.new_zeros(self.B, cmds.size(1), cmds.size(2))
+                if cmds.size(1) > 1:
+                    self.prev_tail[idx, :-1] = cmds[:, 1:]
+                self.prev_tail[idx, -1] = goal[idx]
+                self.has_prev[idx] = True
             if self.proposal is not None:
                 self.proposal.add_planner_commands(cmds.flatten(0, 1))
             if self.pairs is not None:

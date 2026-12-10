@@ -421,6 +421,54 @@ beam_pusht_scratch_150)
     --tag "beam_scratch_fm_hilbert_w16_b16_k4_nogate_off150_s${SEED}"
   ;;
 
+beam_v2_pusht_150)
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4
+    --search beam --beam-width 16 --beam-branch 16 --beam-root 128 --n-hops 5 --beam-div 3.0
+    --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val --trace
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "div" ]; then
+    python -m leom.evaluate "${BASE[@]}" --replan-hyst 0.0 \
+      --tag "beam2_rel_fm_hilbert_r128_w16_b16_k5_div3_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "hyst" ]; then
+    python -m leom.evaluate "${BASE[@]}" --replan-hyst 1.5 \
+      --tag "beam2_rel_fm_hilbert_r128_w16_b16_k5_div3_hyst1p5_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ref" ]; then
+    python -m leom.evaluate \
+      --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+      --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4 \
+      --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+      --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0 \
+      --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val --trace \
+      --tag "beam2_ref_learned_hilbert_nogate_off150_s${SEED}"
+  fi
+  ;;
+
+beam_v2_scratch_150)
+  BASE=(
+    --task pusht --lewm "runs/pusht_scratch/lewm" --latents "latents/pusht_scratch.pt"
+    --heads "runs/pusht_scratch/heads_s${SEED}.pt"
+    --method hier --option "runs/pusht_scratch/option_pr1_s${SEED}.pt" --cost hilbert --w-dist 4
+    --search beam --beam-width 16 --beam-branch 16 --beam-root 128 --n-hops 5 --beam-div 3.0
+    --subgoal "runs/pusht_scratch/subgoal_fm_s${SEED}.pt" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "div" ]; then
+    python -m leom.evaluate "${BASE[@]}" --replan-hyst 0.0 \
+      --tag "beam2_scratch_fm_hilbert_r128_w16_b16_k5_div3_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "hyst" ]; then
+    python -m leom.evaluate "${BASE[@]}" --replan-hyst 1.5 \
+      --tag "beam2_scratch_fm_hilbert_r128_w16_b16_k5_div3_hyst1p5_nogate_off150_s${SEED}"
+  fi
+  ;;
+
 *)
   echo "Unknown STAGE=$STAGE"
   exit 1
