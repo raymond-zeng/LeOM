@@ -469,6 +469,35 @@ beam_v2_scratch_150)
   fi
   ;;
 
+beam_v3_pusht_150)
+  COMMON=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4
+    --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val --trace
+  )
+  BEAM_ARGS=(
+    --search beam --beam-width 16 --beam-branch 16 --beam-root 768 --n-hops 5 --beam-div 0.0
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "r768" ]; then
+    python -m leom.evaluate "${COMMON[@]}" "${BEAM_ARGS[@]}" --replan-hyst 0.0 \
+      --tag "beam3_rel_fm_hilbert_r768_w16_b16_k5_div0_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "gsnap" ]; then
+    python -m leom.evaluate "${COMMON[@]}" "${BEAM_ARGS[@]}" --replan-hyst 0.0 --goal-snap \
+      --tag "beam3_rel_fm_hilbert_r768_w16_b16_k5_div0_gsnap_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ghyst" ]; then
+    python -m leom.evaluate "${COMMON[@]}" "${BEAM_ARGS[@]}" --replan-hyst 1.5 --goal-snap \
+      --tag "beam3_rel_fm_hilbert_r768_w16_b16_k5_div0_ghyst1p5_gsnap_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "lgsnap" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --search learned --goal-snap \
+      --tag "beam3_ref_learned_hilbert_gsnap_off150_s${SEED}"
+  fi
+  ;;
+
 *)
   echo "Unknown STAGE=$STAGE"
   exit 1

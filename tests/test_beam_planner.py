@@ -118,3 +118,57 @@ def test_beam_diversity_and_hysteresis():
     cmds, _ = pl.plan(z, g, prev=prev)
     assert torch.allclose(cmds[:, 0], prev[:, 0])
 
+    # With prev_mask=[True, False], only row 0 keeps prev; row 1 ignores prev despite large replan_hyst.
+    prev_mask = torch.tensor([True, False])
+    cmds2, _ = pl.plan(z, g, prev=prev, prev_mask=prev_mask)
+    assert torch.allclose(cmds2[0, 0], prev[0, 0])
+    assert not torch.allclose(cmds2[1, 0], prev[1, 0])
+
+
+def test_hier_agent_gates_prev_on_timeout_and_near_goal():
+    from leom.lowlevel import LowLevel, Window
+    from leom.planner import HierAgent
+
+    class DummyLL(LowLevel):
+        history_size, latent_dim, action_dim = 1, 2, 2
+
+        def next(self, window, a):
+            return window.last + a
+
+    om = _DetourOM()
+    cost = lambda a, b: (a - b).norm(dim=-1)
+    fm = FlowMatchingSubgoalHead(latent_dim=2, k_max=4, hidden=32, depth=2, n_steps=2)
+    cfg = PlannerConfig(
+        n_hops=3, search='beam', beam_width=4, beam_branch=4, beam_root=8,
+        replan_hyst=1.5, T_max=2, eps=1.0, surprise=10.0, p_direct=0.0,
+    )
+    pl = CommandPlanner(om, cost, None, cfg, proposer=fm)
+    seen = []
+    orig_plan = pl.plan
+
+    def spy_plan(*args, **kwargs):
+        pm = kwargs.get('prev_mask')
+        seen.append(None if pm is None else pm.tolist())
+        return orig_plan(*args, **kwargs)
+
+    pl.plan = spy_plan
+    ag = HierAgent(DummyLL(), lambda w, c: torch.zeros(w.z.size(0), 2), om, pl)
+    ag.reset(2, torch.device('cpu'))
+    w = Window.single(torch.zeros(2, 2), 2)
+    g = torch.tensor([[10.0, 0.0], [1.2, 0.0]])  # env 1 is within 1.5*eps after hop
+    ag.act(w, g)  # step 0 -> initial plan
+    assert seen[-1] is None and ag.has_prev.all()
+    ag.act(w, g)  # step 1
+    ag.act(w, g)  # step 2 -> timeout (steps == T_max == 2) clears has_prev before replan
+    assert seen[-1] is None  # all cleared after timeout
+    assert ag.counts['timeout'] == 2
+
+    # When both envs arrive cleanly, env 1 (near goal < 1.5*eps) still drops hysteresis
+    w_arr = Window.single(ag.cmd.clone(), 2)
+    g2 = torch.stack([torch.tensor([50.0, 50.0]), ag.cmd[1].clone()])  # env 1 at goal (< 1.5*eps)
+    ag.act(w_arr, g2)
+    assert ag.counts['arrived'] == 2
+    assert seen[-1] == [True, False]
+
+
+

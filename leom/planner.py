@@ -387,12 +387,13 @@ class CommandPlanner:
         return torch.stack(picks, dim=1)
 
     @torch.no_grad()
-    def plan_beam(self, z, g, prev=None):
+    def plan_beam(self, z, g, prev=None, prev_mask=None):
         """Multi-hop option-space beam search over FM and/or local stitching bank proposals.
 
         Expands M0 = max(M, beam_root) candidates at depth 0, then top-W diverse frontier states
         by M candidates per hop in single batched option-model passes. Optionally seeds depth 0
-        with shifted previous-plan commands `prev` (B, K, D) and applies replanning hysteresis.
+        with shifted previous-plan commands `prev` (B, K, D) and applies replanning hysteresis
+        on entries where `prev_mask` is True.
         """
         c = self.cfg
         B, D, K = z.size(0), z.size(1), c.n_hops
@@ -401,7 +402,11 @@ class CommandPlanner:
         max_b = max(1, 16384 // max(1, max(M0, W * M)))
         if B > max_b:
             chunks = [
-                self.plan_beam(z[i:i + max_b], g[i:i + max_b], None if prev is None else prev[i:i + max_b])
+                self.plan_beam(
+                    z[i:i + max_b], g[i:i + max_b],
+                    None if prev is None else prev[i:i + max_b],
+                    None if prev_mask is None else prev_mask[i:i + max_b],
+                )
                 for i in range(0, B, max_b)
             ]
             cmds = torch.cat([ch[0] for ch in chunks], 0)
@@ -464,7 +469,7 @@ class CommandPlanner:
                 cp = snap_to(cp, nodes, c.snap)
             if c.min_hop_dist > 0.0:
                 dist_goal = torch.linalg.norm(gf - zf, dim=-1)
-                for _retry in range(2):
+                for _retry in range(3):
                     too_short = (torch.linalg.norm(cp - zf, dim=-1) < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
                     if not too_short.any():
                         break
@@ -501,15 +506,25 @@ class CommandPlanner:
         # keeps closed-loop safety while suppressing noisy replanning flip-flops.
         prev_total = prev_pred = still_prev = None
         if prev is not None:
-            prev_cost, prev_pred = self.evaluate(z, g, prev[:, None])
-            prev_total = prev_cost[:, 0]
-            best_total = prev_total.clone()
-            best_cmds = prev.clone()
-            best_lands = prev_pred['landing'][:, 0].clone()
-            best_taus = prev_pred['tau'][:, 0].clone()
-            best_ps = prev_pred['p'][:, 0].clone()
-            best_k = prev_pred['k_best'][:, 0].clone()
-            still_prev = torch.ones(B, dtype=torch.bool, device=z.device)
+            valid_prev = torch.ones(B, dtype=torch.bool, device=z.device) if prev_mask is None else prev_mask
+            if valid_prev.any():
+                prev_cost, prev_pred = self.evaluate(z, g, prev[:, None])
+                prev_total = torch.where(valid_prev, prev_cost[:, 0], float('inf'))
+                best_total = prev_total.clone()
+                if valid_prev.all():
+                    best_cmds = prev.clone()
+                    best_lands = prev_pred['landing'][:, 0].clone()
+                    best_taus = prev_pred['tau'][:, 0].clone()
+                    best_ps = prev_pred['p'][:, 0].clone()
+                    best_k = prev_pred['k_best'][:, 0].clone()
+                else:
+                    vm = valid_prev[:, None]
+                    best_cmds = torch.where(vm[:, :, None], prev, best_cmds)
+                    best_lands = torch.where(vm[:, :, None], prev_pred['landing'][:, 0], best_lands)
+                    best_taus = torch.where(vm, prev_pred['tau'][:, 0], best_taus)
+                    best_ps = torch.where(vm, prev_pred['p'][:, 0], best_ps)
+                    best_k = torch.where(valid_prev, prev_pred['k_best'][:, 0], best_k)
+                still_prev = valid_prev.clone()
 
         for d in range(K):
             branch_d = M0 if d == 0 else M
@@ -586,7 +601,7 @@ class CommandPlanner:
         return best_cmds, {'tau': best_taus, 'p': best_ps, 'landing': best_lands, 'k_best': best_k}
 
     @torch.no_grad()
-    def _search(self, z, g, demo=None, prev=None):
+    def _search(self, z, g, demo=None, prev=None, prev_mask=None):
         c = self.cfg
         if c.search == 'restricted':
             return self.plan_restricted(z, g)
@@ -595,7 +610,7 @@ class CommandPlanner:
         if c.search == 'learned':
             return self.plan_learned(z, g)
         if c.search == 'beam':
-            return self.plan_beam(z, g, prev=prev)
+            return self.plan_beam(z, g, prev=prev, prev_mask=prev_mask)
         if self.bank is None or self.std is None:
             raise ValueError(f'search={c.search!r} requires a latent bank')
         B, D, S, K = z.size(0), z.size(1), c.samples, c.n_hops
@@ -623,7 +638,7 @@ class CommandPlanner:
         return cmds[ar, b], best_pred
 
     @torch.no_grad()
-    def plan(self, z, g, demo=None, prev=None):
+    def plan(self, z, g, demo=None, prev=None, prev_mask=None):
         c = self.cfg
         self.calls += 1
         B, K, D = z.size(0), c.n_hops, z.size(1)
@@ -648,14 +663,15 @@ class CommandPlanner:
                     return cmds, pred
                 sub_demo = None if demo is None else demo[~direct]
                 sub_prev = None if prev is None else prev[~direct]
-                sub_cmds, sub_pred = self._search(z[~direct], g[~direct], sub_demo, sub_prev)
+                sub_pm = None if prev_mask is None else prev_mask[~direct]
+                sub_cmds, sub_pred = self._search(z[~direct], g[~direct], sub_demo, sub_prev, sub_pm)
                 cmds[~direct] = sub_cmds
                 for k in pred:
                     pred[k][~direct] = sub_pred[k]
                 return cmds, pred
         else:
             self.last_direct = torch.zeros(B, dtype=torch.bool, device=z.device)
-        return self._search(z, g, demo, prev)
+        return self._search(z, g, demo, prev, prev_mask)
 
 
 class HierAgent:
@@ -715,6 +731,10 @@ class HierAgent:
         self.counts['timeout'] += int((rows & ~arrived).sum())
         err = (z - self.pred_land).norm(dim=-1)
         self.counts['surprise'] += int((rows & (err > c.surprise)).sum())
+        if self.prev_tail is not None:
+            # Drop warm-start continuation after timeouts or landing surprises so stalled
+            # plans never carry forward under hysteresis.
+            self.has_prev &= ~(rows & (~arrived | (err > c.surprise)))
         self.hops.append(Hops(
             self.z_start[rows].clone(), self.cmd[rows].clone(), z[rows].clone(),
             self.steps[rows].float(), arrived[rows].clone(),
@@ -785,19 +805,17 @@ class HierAgent:
             need &= ~done_t
         if need.any():
             idx = torch.nonzero(need).squeeze(-1)
-            prev_sub = None
-            if self.prev_tail is not None and c.search == 'beam' and self.has_prev[idx].any():
-                if self.has_prev[idx].all():
+            prev_sub = prev_mask_sub = None
+            if self.prev_tail is not None and c.search == 'beam':
+                # Also drop warm-start near the goal so hysteresis never holds back terminal alignment.
+                near_g = (z[idx] - goal[idx]).norm(dim=-1) < 1.5 * c.eps
+                self.has_prev[idx] &= ~near_g
+                if self.has_prev[idx].any():
                     prev_sub = self.prev_tail[idx]
-                else:
-                    prev_sub = torch.where(
-                        self.has_prev[idx, None, None],
-                        self.prev_tail[idx],
-                        goal[idx, None, :].expand(-1, c.n_hops, -1),
-                    )
+                    prev_mask_sub = self.has_prev[idx]
             cmds, pred = self.planner.plan(z[idx], goal[idx],
                                            None if self.demo is None else self.demo[idx],
-                                           prev=prev_sub)
+                                           prev=prev_sub, prev_mask=prev_mask_sub)
             self.counts['plans'] += 1
             self.counts['hops'] += len(idx)
             if c.search == 'beam':
