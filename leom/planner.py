@@ -15,6 +15,7 @@ once per action block, so `evaluate.py` and the toy run them identically:
 """
 
 from dataclasses import dataclass
+import math
 
 import torch
 
@@ -50,6 +51,10 @@ class PlannerConfig:
     beam_branch: int = 16  # 'beam': candidate commands expanded per frontier state
     beam_root: int = 128  # 'beam': depth-0 candidate fan-out before pruning to beam_width (0: use beam_branch)
     beam_div: float = 0.0  # 'beam': minimum latent separation between kept frontier landings (0: off)
+    beam_k_strat: bool = False  # 'beam': preserve balanced root frontier across proposer horizons k=1..k_max
+    beam_funnel: bool = False  # 'beam': wide-to-narrow frontier (4*W -> 2*W -> W) at constant W*M work
+    beam_softmin: float = 0.0  # 'beam': softmin Bellman backup inverse temperature (>0 for expectimax tree backup)
+    beam_tree_fanout: str = ''  # 'beam': comma-separated tree fanouts per depth (e.g. '64,4,3,3')
     replan_hyst: float = 0.0  # MPC hysteresis: keep shifted previous plan if within this margin of fresh plan
     local_bank_k: int = 128  # 'beam': local reachable bank pool per frontier state when mix_bank > 0
     flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
@@ -386,71 +391,102 @@ class CommandPlanner:
             avail = torch.where(keep_mask, cand_avail, avail)
         return torch.stack(picks, dim=1)
 
-    @torch.no_grad()
-    def plan_beam(self, z, g, prev=None, prev_mask=None):
-        """Multi-hop option-space beam search over FM and/or local stitching bank proposals.
+    @staticmethod
+    def _select_k_stratified(total_b: torch.Tensor, k_idx: torch.Tensor, W: int, k_max: int) -> torch.Tensor:
+        """Keep up to W indices per row, allocating proposer slots evenly across horizon buckets k=0..k_max-1."""
+        B, C = total_b.shape
+        next_w = min(W, C)
+        if next_w == C:
+            return torch.arange(C, device=total_b.device)[None].expand(B, C)
+        reserved = torch.nonzero(k_idx < 0).squeeze(-1)[:next_w]
+        picks = [reserved[None].expand(B, -1)] if len(reserved) > 0 else []
+        taken = torch.zeros(B, C, dtype=torch.bool, device=total_b.device)
+        if len(reserved) > 0:
+            taken[:, reserved] = True
+        rem = next_w - len(reserved)
+        buckets = [torch.nonzero(k_idx == b).squeeze(-1) for b in range(k_max)]
+        buckets = [bk for bk in buckets if len(bk) > 0]
+        if buckets and rem > 0:
+            q, r = divmod(rem, len(buckets))
+            for bi, bk in enumerate(buckets):
+                take = min(len(bk), q + (1 if bi < r else 0))
+                if take <= 0:
+                    continue
+                loc = total_b[:, bk].topk(take, dim=1, largest=False).indices
+                chosen = bk[loc]
+                picks.append(chosen)
+                taken.scatter_(1, chosen, True)
+        picked = torch.cat(picks, dim=1) if picks else total_b.new_empty(B, 0, dtype=torch.long)
+        shortfall = next_w - picked.size(1)
+        if shortfall > 0:
+            avail_scores = torch.where(taken, float('inf'), total_b)
+            fill = avail_scores.topk(shortfall, dim=1, largest=False).indices
+            picked = torch.cat([picked, fill], dim=1)
+        return picked
 
-        Expands M0 = max(M, beam_root) candidates at depth 0, then top-W diverse frontier states
-        by M candidates per hop in single batched option-model passes. Optionally seeds depth 0
-        with shifted previous-plan commands `prev` (B, K, D) and applies replanning hysteresis
-        on entries where `prev_mask` is True.
-        """
+    def _beam_prep(self, z):
         c = self.cfg
-        B, D, K = z.size(0), z.size(1), c.n_hops
-        W, M = max(1, c.beam_width), max(1, c.beam_branch)
-        M0 = max(M, c.beam_root) if c.beam_root > 0 else M
-        max_b = max(1, 16384 // max(1, max(M0, W * M)))
-        if B > max_b:
-            chunks = [
-                self.plan_beam(
-                    z[i:i + max_b], g[i:i + max_b],
-                    None if prev is None else prev[i:i + max_b],
-                    None if prev_mask is None else prev_mask[i:i + max_b],
-                )
-                for i in range(0, B, max_b)
-            ]
-            cmds = torch.cat([ch[0] for ch in chunks], 0)
-            pred = {k: torch.cat([ch[1][k] for ch in chunks], 0) for k in chunks[0][1]}
-            return cmds, pred
-
         if c.mix_bank < 1.0 and self.proposer is None:
             raise ValueError('search=beam with mix_bank < 1.0 requires a proposer')
         nodes = None
         if c.snap > 0 or c.mix_bank > 0.0:
             if self.bank is None:
                 raise ValueError('snap > 0 or mix_bank > 0 requires a latent bank')
-            nodes = self.bank[torch.randint(len(self.bank), (min(c.bank_sample, len(self.bank)),), device=z.device)]
+            if len(self.bank) <= c.bank_sample:
+                nodes = self.bank
+            else:
+                nodes = self.bank[torch.randint(len(self.bank), (c.bank_sample,), device=z.device)]
+        return nodes
 
-        use_guidance = (
-            isinstance(self.proposer, FlowMatchingSubgoalHead)
-            and c.guide_scale > 0.0
-            and not c.score.startswith('commanded')
-        )
-        diff_cost = not hasattr(self.cost, 'graph')
-
-        def _guide_energy(cz, cc, cg):
-            out = self.om(cz, cc)
-            self.om_rows += len(cz)
-            p = torch.sigmoid(out['p_logit'])
-            if c.score == 'progress':
-                e = c.w_tau * out['tau']
-                if diff_cost:
-                    e = e + c.w_dist * (p * self.cost(out['landing'], cg) + (1.0 - p) * self.cost(cz, cg))
-                if c.p_min > 0.0:
-                    e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
-                return e
-            e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4))
-            if diff_cost:
-                e = e + c.w_dist * self.cost(out['landing'], cg)
-            return e
-
-        def _propose_k(cur_z, cur_g, n_prop):
-            N = cur_z.size(0)
-            if n_prop <= 0:
-                return cur_z.new_empty(N, 0, D)
+    def _beam_candidates(self, cur_z, cur_g, branch_d, cyclic_k, nodes, prev_first=None, include_goal=True):
+        """Generate (N, branch_d, D) subgoal candidates plus (branch_d,) horizon bucket tags (-1 for fixed)."""
+        c = self.cfg
+        N, D = cur_z.shape
+        dev = cur_z.device
+        parts, tag_parts = [], []
+        if include_goal and branch_d >= 1:
+            parts.append(cur_g[:, None])
+            tag_parts.append(torch.tensor([-1], device=dev, dtype=torch.long))
+        if prev_first is not None and len(parts) < branch_d:
+            parts.append(prev_first[:, None])
+            tag_parts.append(torch.tensor([-1], device=dev, dtype=torch.long))
+        n_rest = max(0, branch_d - len(parts))
+        n_mix = min(n_rest, max(0, int(round(n_rest * c.mix_bank)))) if c.mix_bank > 0.0 else 0
+        n_prop = n_rest - n_mix
+        if n_prop > 0:
+            k_max = self.proposer.k_max
             zf = cur_z[:, None].expand(N, n_prop, D).reshape(N * n_prop, D)
             gf = cur_g[:, None].expand(N, n_prop, D).reshape(N * n_prop, D)
-            k = (torch.arange(n_prop, device=z.device).repeat(N) % self.proposer.k_max) + 1
+            if cyclic_k:
+                base_k = torch.arange(n_prop, device=dev) % k_max
+                k = base_k.repeat(N) + 1
+                tag_parts.append(base_k.to(torch.long))
+            else:
+                k = torch.randint(1, k_max + 1, (N * n_prop,), device=dev)
+                tag_parts.append(torch.full((n_prop,), k_max, device=dev, dtype=torch.long))
+            use_guidance = (
+                isinstance(self.proposer, FlowMatchingSubgoalHead)
+                and c.guide_scale > 0.0
+                and not c.score.startswith('commanded')
+            )
+            diff_cost = not hasattr(self.cost, 'graph')
+
+            def _guide_energy(cz, cc, cg):
+                out = self.om(cz, cc)
+                self.om_rows += len(cz)
+                p = torch.sigmoid(out['p_logit'])
+                if c.score == 'progress':
+                    e = c.w_tau * out['tau']
+                    if diff_cost:
+                        e = e + c.w_dist * (p * self.cost(out['landing'], cg) + (1.0 - p) * self.cost(cz, cg))
+                    if c.p_min > 0.0:
+                        e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
+                    return e
+                e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4))
+                if diff_cost:
+                    e = e + c.w_dist * self.cost(out['landing'], cg)
+                return e
+
             if isinstance(self.proposer, FlowMatchingSubgoalHead):
                 if use_guidance:
                     cp = self.proposer.sample_guided(
@@ -473,7 +509,7 @@ class CommandPlanner:
                     too_short = (torch.linalg.norm(cp - zf, dim=-1) < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
                     if not too_short.any():
                         break
-                    kr = torch.randint(1, self.proposer.k_max + 1, (int(too_short.sum()),), device=z.device)
+                    kr = torch.randint(1, k_max + 1, (int(too_short.sum()),), device=dev)
                     if isinstance(self.proposer, FlowMatchingSubgoalHead):
                         rep = self.proposer.sample(
                             zf[too_short], gf[too_short], kr,
@@ -484,7 +520,176 @@ class CommandPlanner:
                     if c.snap > 0:
                         rep = snap_to(rep, nodes, c.snap)
                     cp[too_short] = rep
-            return cp.view(N, n_prop, D)
+            parts.append(cp.view(N, n_prop, D))
+        if n_mix > 0:
+            parts.append(self._local_support(cur_z, cur_g, nodes, n_mix))
+            m_tag = self.proposer.k_max if self.proposer is not None else 0
+            tag_parts.append(torch.full((n_mix,), m_tag, device=dev, dtype=torch.long))
+        return torch.cat(parts, dim=1), torch.cat(tag_parts, dim=0)
+
+    @torch.no_grad()
+    def plan_tree(self, z, g, prev=None, prev_mask=None):
+        """Multi-hop option-space tree search with exact Bellman / softmin expectimax backup."""
+        c = self.cfg
+        B, D = z.shape
+        fanout = [int(x) for x in c.beam_tree_fanout.split(',') if x.strip()] if c.beam_tree_fanout else [max(1, c.beam_width)] * max(1, c.n_hops)
+        K = len(fanout)
+        M0 = max(fanout[0], c.beam_root) if c.beam_root > 0 else fanout[0]
+        total_leaves = fanout[0]
+        for m in fanout[1:]:
+            total_leaves *= max(1, m)
+        max_b = max(1, 16384 // max(1, max(M0, total_leaves)))
+        if B > max_b:
+            chunks = [
+                self.plan_tree(
+                    z[i:i + max_b], g[i:i + max_b],
+                    None if prev is None else prev[i:i + max_b],
+                    None if prev_mask is None else prev_mask[i:i + max_b],
+                )
+                for i in range(0, B, max_b)
+            ]
+            return torch.cat([ch[0] for ch in chunks], 0), {k: torch.cat([ch[1][k] for ch in chunks], 0) for k in chunks[0][1]}
+
+        nodes = self._beam_prep(z)
+        prev_total = prev_pred = still_prev = None
+        if prev is not None and (c.replan_hyst > 0.0 or c.beam_softmin <= 0.0):
+            valid_prev = torch.ones(B, dtype=torch.bool, device=z.device) if prev_mask is None else prev_mask
+            if valid_prev.any():
+                pc, pp = self.evaluate(z, g, prev[:, None])
+                prev_total = torch.where(valid_prev, pc[:, 0], float('inf'))
+                prev_pred = pp
+                still_prev = valid_prev.clone()
+
+        nodes_z = z[:, None]
+        run = torch.zeros(B, 1, device=z.device)
+        levels = []
+        for d in range(K):
+            m = M0 if d == 0 else max(1, fanout[d])
+            N_prev = nodes_z.size(1)
+            zf = nodes_z.reshape(B * N_prev, D)
+            gf = g[:, None].expand(B, N_prev, D).reshape(B * N_prev, D)
+            prev_first = prev[:, 0] if (d == 0 and prev is not None and m >= 2) else None
+            include_goal = (d == 0) or (m >= 4)
+            ck, k_idx = self._beam_candidates(zf, gf, m, cyclic_k=(d == 0), nodes=nodes,
+                                              prev_first=prev_first, include_goal=include_goal)
+            ck_flat = ck.reshape(B * N_prev * m, D)
+            z_exp = zf[:, None].expand(B * N_prev, m, D).reshape(B * N_prev * m, D)
+            g_exp = gf[:, None].expand(B * N_prev, m, D).reshape(B * N_prev * m, D)
+            run_exp = run.reshape(B * N_prev, 1).expand(B * N_prev, m).reshape(B * N_prev * m)
+            out = self.om(z_exp, ck_flat)
+            self.om_rows += len(ck_flat)
+            new_run, stop_cost, new_z, p = self._step_score(z_exp, ck_flat, out, g_exp, run_exp)
+            N_d = N_prev * m
+            cmd_b = ck.view(B, N_d, D)
+            land_b = new_z.view(B, N_d, D)
+            tau_b = out['tau'].view(B, N_d)
+            p_b = p.view(B, N_d)
+            stop_b = stop_cost.view(B, N_d)
+            run_b = new_run.view(B, N_d)
+            if d == 0 and M0 > fanout[0]:
+                keep_w = fanout[0]
+                if c.beam_k_strat and self.proposer is not None:
+                    top_idx = self._select_k_stratified(stop_b, k_idx, keep_w, self.proposer.k_max)
+                else:
+                    top_idx = self._select_beam(stop_b, land_b, keep_w, c.beam_div)
+                cmd_b = cmd_b.gather(1, top_idx[..., None].expand(-1, -1, D))
+                land_b = land_b.gather(1, top_idx[..., None].expand(-1, -1, D))
+                tau_b = tau_b.gather(1, top_idx)
+                p_b = p_b.gather(1, top_idx)
+                stop_b = stop_b.gather(1, top_idx)
+                run_b = run_b.gather(1, top_idx)
+                N_d = keep_w
+            levels.append({'cmd': cmd_b, 'land': land_b, 'tau': tau_b, 'p': p_b, 'stop': stop_b})
+            nodes_z = land_b
+            run = run_b
+
+        V = levels[-1]['stop']
+        best_cmds = levels[-1]['cmd'].unsqueeze(2)
+        best_lands = levels[-1]['land'].unsqueeze(2)
+        best_taus = levels[-1]['tau'].unsqueeze(2)
+        best_ps = levels[-1]['p'].unsqueeze(2)
+        best_k_rel = torch.zeros_like(V, dtype=torch.long)
+
+        for d in range(K - 2, -1, -1):
+            lv = levels[d]
+            m_next = max(1, fanout[d + 1])
+            N_d = lv['stop'].size(1)
+            Vc = V.view(B, N_d, m_next)
+            v_min, ch_idx = Vc.min(dim=-1)
+            if c.beam_softmin > 0.0 and m_next > 1:
+                V_cont = v_min - (torch.logsumexp(-c.beam_softmin * (Vc - v_min[..., None]), dim=-1) - math.log(m_next)) / c.beam_softmin
+            else:
+                V_cont = v_min
+            stop_here = lv['stop'] <= V_cont
+            V = torch.where(stop_here, lv['stop'], V_cont)
+            rem = K - 1 - d
+            sel_cmds = best_cmds.view(B, N_d, m_next, rem, D).gather(2, ch_idx[..., None, None, None].expand(-1, -1, 1, rem, D)).squeeze(2)
+            sel_lands = best_lands.view(B, N_d, m_next, rem, D).gather(2, ch_idx[..., None, None, None].expand(-1, -1, 1, rem, D)).squeeze(2)
+            sel_taus = best_taus.view(B, N_d, m_next, rem).gather(2, ch_idx[..., None, None].expand(-1, -1, 1, rem)).squeeze(2)
+            sel_ps = best_ps.view(B, N_d, m_next, rem).gather(2, ch_idx[..., None, None].expand(-1, -1, 1, rem)).squeeze(2)
+            sel_k = best_k_rel.view(B, N_d, m_next).gather(2, ch_idx[..., None]).squeeze(2)
+            pad_cmd = torch.where(stop_here[..., None, None], g[:, None, None, :].expand(B, N_d, rem, D), sel_cmds)
+            best_cmds = torch.cat([lv['cmd'].unsqueeze(2), pad_cmd], dim=2)
+            best_lands = torch.cat([lv['land'].unsqueeze(2), sel_lands], dim=2)
+            best_taus = torch.cat([lv['tau'].unsqueeze(2), sel_taus], dim=2)
+            best_ps = torch.cat([lv['p'].unsqueeze(2), sel_ps], dim=2)
+            best_k_rel = torch.where(stop_here, torch.zeros_like(sel_k), sel_k + 1)
+
+        root_v, r_idx = V.min(dim=1)
+        ar = torch.arange(B, device=z.device)
+        out_cmds, out_lands, out_taus, out_ps, out_k = best_cmds[ar, r_idx], best_lands[ar, r_idx], best_taus[ar, r_idx], best_ps[ar, r_idx], best_k_rel[ar, r_idx]
+        if still_prev is not None:
+            keep_prev = still_prev & ~(root_v < (prev_total - c.replan_hyst))
+            if keep_prev.any():
+                kp = keep_prev[:, None]
+                n_copy = min(K, prev.size(1))
+                p_cmd = g[:, None].expand(B, K, D).clone()
+                p_land = g[:, None].expand(B, K, D).clone()
+                p_tau = z.new_zeros(B, K)
+                p_p = z.new_zeros(B, K)
+                p_cmd[:, :n_copy] = prev[:, :n_copy]
+                p_land[:, :n_copy] = prev_pred['landing'][:, 0, :n_copy]
+                p_tau[:, :n_copy] = prev_pred['tau'][:, 0, :n_copy]
+                p_p[:, :n_copy] = prev_pred['p'][:, 0, :n_copy]
+                out_cmds = torch.where(kp[:, :, None], p_cmd, out_cmds)
+                out_lands = torch.where(kp[:, :, None], p_land, out_lands)
+                out_taus = torch.where(kp, p_tau, out_taus)
+                out_ps = torch.where(kp, p_p, out_ps)
+                out_k = torch.where(keep_prev, prev_pred['k_best'][:, 0].clamp(max=K - 1), out_k)
+        return out_cmds, {'tau': out_taus, 'p': out_ps, 'landing': out_lands, 'k_best': out_k}
+
+    @torch.no_grad()
+    def plan_beam(self, z, g, prev=None, prev_mask=None):
+        """Multi-hop option-space beam search over FM and/or local stitching bank proposals.
+
+        Expands M0 = max(M, beam_root) candidates at depth 0, then top-W diverse frontier states
+        by M candidates per hop in single batched option-model passes. Optionally seeds depth 0
+        with shifted previous-plan commands `prev` (B, K, D) and applies replanning hysteresis
+        on entries where `prev_mask` is True.
+        """
+        c = self.cfg
+        if c.beam_tree_fanout:
+            return self.plan_tree(z, g, prev=prev, prev_mask=prev_mask)
+        B, D, K = z.size(0), z.size(1), c.n_hops
+        W, M = max(1, c.beam_width), max(1, c.beam_branch)
+        M0 = max(M, c.beam_root) if c.beam_root > 0 else M
+        work_budget = W * M
+        max_w = max(W, 4 * W) if c.beam_funnel else W
+        max_b = max(1, 16384 // max(1, max(M0, max_w * M)))
+        if B > max_b:
+            chunks = [
+                self.plan_beam(
+                    z[i:i + max_b], g[i:i + max_b],
+                    None if prev is None else prev[i:i + max_b],
+                    None if prev_mask is None else prev_mask[i:i + max_b],
+                )
+                for i in range(0, B, max_b)
+            ]
+            cmds = torch.cat([ch[0] for ch in chunks], 0)
+            pred = {k: torch.cat([ch[1][k] for ch in chunks], 0) for k in chunks[0][1]}
+            return cmds, pred
+
+        nodes = self._beam_prep(z)
 
         # Beam state: (B, cur_w, ...)
         cur_w = 1
@@ -527,21 +732,12 @@ class CommandPlanner:
                 still_prev = valid_prev.clone()
 
         for d in range(K):
-            branch_d = M0 if d == 0 else M
-            n_rest = max(0, branch_d - (2 if (d == 0 and prev is not None) else 1))
-            n_mix = min(n_rest, max(0, int(round(n_rest * c.mix_bank)))) if c.mix_bank > 0.0 else 0
-            n_prop = n_rest - n_mix
-
+            branch_d = M0 if d == 0 else (max(2, work_budget // cur_w) if c.beam_funnel else M)
             zf = zk.reshape(B * cur_w, D)
             gf = g[:, None].expand(B, cur_w, D).reshape(B * cur_w, D)
-            parts = [gf[:, None]]  # candidate 0: command goal g directly
-            if d == 0 and prev is not None:
-                parts.append(prev[:, 0:1])  # candidate 1: warm-start next hop from previous plan
-            if n_prop > 0:
-                parts.append(_propose_k(zf, gf, n_prop))
-            if n_mix > 0:
-                parts.append(self._local_support(zf, gf, nodes, n_mix))
-            ck = torch.cat(parts, dim=1)  # (B * cur_w, branch_d, D)
+            prev_first = prev[:, 0] if (d == 0 and prev is not None and branch_d >= 2) else None
+            ck, k_idx = self._beam_candidates(zf, gf, branch_d, cyclic_k=(d == 0), nodes=nodes,
+                                              prev_first=prev_first, include_goal=True)
 
             ck_flat = ck.reshape(B * cur_w * branch_d, D)
             z_exp = zf[:, None].expand(B * cur_w, branch_d, D).reshape(B * cur_w * branch_d, D)
@@ -588,8 +784,15 @@ class CommandPlanner:
                     best_cmds[ii, d + 1:] = g[ii, None, :]
 
             if d < K - 1:
-                next_w = min(W, C)
-                top_idx = self._select_beam(total_b, new_z_b, next_w, c.beam_div)  # (B, next_w)
+                if c.beam_funnel:
+                    target_w = max(W, 4 * W) if d == 0 else (max(W, 2 * W) if d == 1 else W)
+                else:
+                    target_w = W
+                next_w = min(target_w, C)
+                if d == 0 and c.beam_k_strat and self.proposer is not None:
+                    top_idx = self._select_k_stratified(total_b, k_idx, next_w, self.proposer.k_max)
+                else:
+                    top_idx = self._select_beam(total_b, new_z_b, next_w, c.beam_div)  # (B, next_w)
                 zk = new_z_b.gather(1, top_idx[..., None].expand(-1, -1, D))
                 run = new_run_b.gather(1, top_idx)
                 cmds_hist = cmds_cand.gather(1, top_idx[..., None, None].expand(-1, -1, d + 1, D))

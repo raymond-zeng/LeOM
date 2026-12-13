@@ -334,6 +334,14 @@ def main():
                     help='search=beam: depth-0 candidate fan-out before pruning to beam-width')
     ap.add_argument('--beam-div', type=float, default=PlannerConfig.beam_div,
                     help='search=beam: min latent separation between kept frontier landings (0: off)')
+    ap.add_argument('--beam-k-strat', action='store_true', default=PlannerConfig.beam_k_strat,
+                    help='search=beam: preserve balanced depth-0 frontier across proposer horizons k')
+    ap.add_argument('--beam-funnel', action='store_true', default=PlannerConfig.beam_funnel,
+                    help='search=beam: wide-to-narrow frontier (4W -> 2W -> W) at constant W*M work')
+    ap.add_argument('--beam-softmin', type=float, default=PlannerConfig.beam_softmin,
+                    help='search=beam: softmin Bellman backup inverse temperature (>0 for tree backup)')
+    ap.add_argument('--beam-tree-fanout', default=PlannerConfig.beam_tree_fanout,
+                    help='search=beam: comma-separated branching factors per depth for exact tree backup')
     ap.add_argument('--replan-hyst', type=float, default=PlannerConfig.replan_hyst,
                     help='search=beam: MPC hysteresis margin to keep shifted previous plan')
     ap.add_argument('--local-bank-k', type=int, default=PlannerConfig.local_bank_k,
@@ -477,7 +485,10 @@ def main():
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             mix_bank=args.mix_bank, beam_width=args.beam_width, beam_branch=args.beam_branch,
-                            beam_root=args.beam_root, beam_div=args.beam_div, replan_hyst=args.replan_hyst,
+                            beam_root=args.beam_root, beam_div=args.beam_div,
+                            beam_k_strat=args.beam_k_strat, beam_funnel=args.beam_funnel,
+                            beam_softmin=args.beam_softmin, beam_tree_fanout=args.beam_tree_fanout,
+                            replan_hyst=args.replan_hyst,
                             local_bank_k=args.local_bank_k, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
                             guide_scale=args.guide_scale, guide_every=args.guide_every, guide_clip=args.guide_clip,
                             p_direct=args.p_direct, goal_snap=args.goal_snap, min_hop_dist=args.min_hop_dist,

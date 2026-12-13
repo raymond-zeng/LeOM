@@ -135,6 +135,7 @@ def test_hier_agent_gates_prev_on_timeout_and_near_goal():
         def next(self, window, a):
             return window.last + a
 
+    torch.manual_seed(0)
     om = _DetourOM()
     cost = lambda a, b: (a - b).norm(dim=-1)
     fm = FlowMatchingSubgoalHead(latent_dim=2, k_max=4, hidden=32, depth=2, n_steps=2)
@@ -169,6 +170,121 @@ def test_hier_agent_gates_prev_on_timeout_and_near_goal():
     ag.act(w_arr, g2)
     assert ag.counts['arrived'] == 2
     assert seen[-1] == [True, False]
+
+
+def test_select_k_stratified_and_funnel_beam():
+    import torch
+    from leom.planner import CommandPlanner, PlannerConfig
+
+    total_b = torch.tensor([[100.0, 50.0, 51.0, 52.0, 1.0, 53.0, 54.0, 55.0, 2.0]])
+    k_idx = torch.tensor([-1, 0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long)
+    picks = CommandPlanner._select_k_stratified(total_b, k_idx, W=5, k_max=4)
+    assert picks.shape == (1, 5)
+    assert set(picks[0].tolist()) == {0, 1, 2, 3, 4}
+
+    class _OM:
+        def __call__(self, z, c):
+            land = z + 0.5 * (c - z)
+            return {'landing': land, 'tau': torch.ones(len(z)), 'p_logit': torch.full((len(z),), 3.0)}
+
+    class _Prop:
+        k_max = 4
+        def __call__(self, z, g, k):
+            step = k.float()[:, None] * 0.25
+            return z + step * (g - z)
+
+    cost = lambda x, y: (x - y).norm(dim=-1)
+    cfg = PlannerConfig(
+        n_hops=4, search='beam', beam_width=2, beam_branch=4, beam_root=8,
+        beam_k_strat=True, beam_funnel=True, p_direct=0.0,
+    )
+    pl = CommandPlanner(_OM(), cost, None, cfg, proposer=_Prop())
+    cmds, pred = pl.plan(torch.zeros(3, 2), torch.full((3, 2), 4.0))
+    assert cmds.shape == (3, 4, 2)
+    assert pred['k_best'].shape == (3,)
+    # M0=8 -> W0=8 (b=2 -> 16), W1=4 (b=4 -> 8), W2=2 (b=4 -> 8) -> 8 + 16 + 8 + 8 = 40/env
+    assert pl.om_rows == 3 * 40
+
+
+def test_plan_tree_softmin_rejects_cliff_outlier():
+    import torch
+    from leom.planner import CommandPlanner, PlannerConfig
+
+    class _CliffProp:
+        k_max = 2
+        def __call__(self, z, g, k):
+            # From origin [0,0], k=1 proposes [1,0] (cliff), k=2 proposes [2,0] (safe basin)
+            out = torch.zeros_like(z)
+            at_origin = z[:, 0].abs() < 0.2
+            out[at_origin] = torch.where((k[at_origin] == 1)[:, None],
+                                         torch.tensor([[1.0, 0.0]]), torch.tensor([[2.0, 0.0]]))
+            out[~at_origin] = torch.tensor([[3.0, 0.0]])
+            return out
+
+    class _CliffOM:
+        def __call__(self, z, c):
+            at_origin = z[:, 0].abs() < 0.2
+            at_cliff = (z[:, 0] - 1.0).abs() < 0.2
+            is_goal_cmd = (c[:, 0] - 10.0).abs() < 0.2
+            land = c.clone()
+            # Cliff child 0 (g=[10,0]) hallucinates landing at [9.9,0], all others fail back to [0,0]
+            land[at_cliff & is_goal_cmd] = torch.tensor([9.9, 0.0])
+            land[at_cliff & ~is_goal_cmd] = torch.tensor([0.0, 0.0])
+            # Safe basin ([2,0]) consistently lands at [9.0,0] across all children
+            at_safe = (z[:, 0] - 2.0).abs() < 0.2
+            land[at_safe] = torch.tensor([9.0, 0.0])
+            # At origin: g=[10,0] fails badly at [0,0]; root [1,0] -> [1,0], root [2,0] -> [2,0]
+            land[at_origin & is_goal_cmd] = torch.tensor([0.0, 0.0])
+            return {'landing': land, 'tau': torch.ones(len(z)), 'p_logit': torch.full((len(z),), 5.0)}
+
+    cost = lambda x, y: (x - y).norm(dim=-1)
+    z = torch.zeros(1, 2)
+    g = torch.tensor([[10.0, 0.0]])
+
+    cfg_min = PlannerConfig(
+        n_hops=2, search='beam', beam_root=4, beam_tree_fanout='3,4', beam_softmin=0.0,
+        w_tau=0.0, w_fail=0.0, w_dist=1.0, p_direct=0.0,
+    )
+    cmds_min, _ = CommandPlanner(_CliffOM(), cost, None, cfg_min, proposer=_CliffProp()).plan(z, g)
+    assert torch.allclose(cmds_min[0, 0], torch.tensor([1.0, 0.0]))
+
+    cfg_soft = PlannerConfig(
+        n_hops=2, search='beam', beam_root=4, beam_tree_fanout='3,4', beam_softmin=1.0,
+        w_tau=0.0, w_fail=0.0, w_dist=1.0, p_direct=0.0,
+    )
+    cmds_soft, _ = CommandPlanner(_CliffOM(), cost, None, cfg_soft, proposer=_CliffProp()).plan(z, g)
+    assert torch.allclose(cmds_soft[0, 0], torch.tensor([2.0, 0.0]))
+
+
+def test_plan_tree_hysteresis_and_prev_mask():
+    import torch
+    from leom.planner import CommandPlanner, PlannerConfig
+
+    class _OM:
+        def __call__(self, z, c):
+            return {'landing': 0.5 * (z + c), 'tau': torch.ones(len(z)), 'p_logit': torch.full((len(z),), 3.0)}
+
+    class _Prop:
+        k_max = 4
+        def __call__(self, z, g, k):
+            return 0.5 * (z + g)
+
+    cost = lambda x, y: (x - y).norm(dim=-1)
+    cfg = PlannerConfig(
+        n_hops=4, search='beam', beam_root=8, beam_k_strat=True,
+        beam_tree_fanout='4,3,3', beam_softmin=2.0, replan_hyst=100.0, p_direct=0.0,
+    )
+    pl = CommandPlanner(_OM(), cost, None, cfg, proposer=_Prop())
+    z = torch.zeros(2, 2)
+    g = torch.full((2, 2), 6.0)
+    prev = torch.full((2, 3, 2), 1.23)
+    prev_mask = torch.tensor([True, False])
+    cmds, pred = pl.plan(z, g, prev=prev, prev_mask=prev_mask)
+    assert cmds.shape == (2, 3, 2)
+    assert pred['k_best'].max().item() <= 2
+    assert torch.allclose(cmds[0], prev[0])
+    assert not torch.allclose(cmds[1], prev[1])
+
 
 
 

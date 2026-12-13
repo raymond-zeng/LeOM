@@ -498,6 +498,34 @@ beam_v3_pusht_150)
   fi
   ;;
 
+beam_v4_pusht_150)
+  COMMON=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4
+    --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val --trace
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "funnel" ]; then
+    python -m leom.evaluate "${COMMON[@]}" \
+      --search beam --beam-width 16 --beam-branch 16 --beam-root 128 --n-hops 5 \
+      --beam-div 0.0 --beam-k-strat --beam-funnel --replan-hyst 0.0 \
+      --tag "beam4_rel_fm_hilbert_r128_w16_b16_k5_kstrat_funnel_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "funnel_hyst" ]; then
+    python -m leom.evaluate "${COMMON[@]}" \
+      --search beam --beam-width 16 --beam-branch 16 --beam-root 128 --n-hops 5 \
+      --beam-div 0.0 --beam-k-strat --beam-funnel --replan-hyst 1.0 \
+      --tag "beam4_rel_fm_hilbert_r128_w16_b16_k5_kstrat_funnel_hyst1p0_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "tree_softmin" ]; then
+    python -m leom.evaluate "${COMMON[@]}" \
+      --search beam --beam-root 128 --n-hops 4 --beam-div 0.0 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 --replan-hyst 0.0 \
+      --tag "beam4_rel_fm_hilbert_r128_t64_4_3_3_sm2_kstrat_nogate_off150_s${SEED}"
+  fi
+  ;;
+
 *)
   echo "Unknown STAGE=$STAGE"
   exit 1
