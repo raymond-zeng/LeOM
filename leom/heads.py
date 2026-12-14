@@ -788,7 +788,7 @@ class OptionEnsemble(nn.Module):
 
     def forward(self, z: torch.Tensor, c: torch.Tensor, chunk: int = 16384) -> dict[str, torch.Tensor]:
         N = len(z)
-        if N > chunk and not (z.requires_grad or c.requires_grad):
+        if N > chunk and not torch.is_grad_enabled():
             first = self._calibrated(self._raw_forward(z[:chunk], c[:chunk]))
             out = {k: v.new_empty((N, *v.shape[1:])) for k, v in first.items()}
             for k, v in first.items():

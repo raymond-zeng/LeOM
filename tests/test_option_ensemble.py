@@ -244,7 +244,8 @@ def test_option_ensemble_chunked_forward_matches_unchunked():
     ens.unc_alpha.fill_(0.4)
     z = torch.randn(25, 4)
     c = torch.randn(25, 4)
-    full = ens(z, c, chunk=100)
-    chunked = ens(z, c, chunk=7)
+    with torch.no_grad():
+        full = ens(z, c, chunk=100)
+        chunked = ens(z, c, chunk=7)
     for k in full:
         assert torch.allclose(full[k], chunked[k], atol=1e-6), f'mismatch on {k}'
