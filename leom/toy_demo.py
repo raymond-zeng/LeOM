@@ -15,38 +15,51 @@ model, harvests (state, command) pairs where it searched, and retrains.
 """
 
 import argparse
+import copy
 
 import torch
 
 from leom.common import fmt, seed_all
 from leom.distance import data_qrl_step, make_cost
-from leom.heads import OptionModel, QuasimetricHead
-from leom.hops import CommandProposal, PairPool, generate_hops, imagine
+from leom.heads import FlowOptionModel, OptionModel, QuasimetricHead
+from leom.hops import CommandProposal, PairPool, generate_chained_hops, generate_hops, imagine
 from leom.losses import QRLDual
 from leom.lowlevel import Window
 from leom.metrics import anchor_candidates, per_anchor_spearman
 from leom.planner import CommandPlanner, FlatAgent, HierAgent, PlannerConfig, imagined_episodes
-from leom.stage2 import dH_step, evaluate_option_model, label_mask, option_step
+from leom.stage2 import dH_smdp_step, dH_step, evaluate_option_model, label_mask, option_step
 from leom.toy import GridBFS, ToyWorld, crossing_tasks, greedy, make_buffer, run_episodes
 
 
 def run(n_episodes=300, n_hops=30000, steps=3000, rounds=0, n_tasks=32, T_max=12,
-        eps=0.03, seed=0, verbose=True):
+        eps=0.03, seed=0, verbose=True, om_kind='mlp', dH_loss='qrl',
+        chained_hops=0, om_chain_weight=0.0, teleport=False):
     log = print if verbose else (lambda *a, **k: None)
     gen = seed_all(seed)
-    world, pi = ToyWorld(), greedy()
+    world, pi = ToyWorld(teleport=teleport), greedy()
     buf = make_buffer(world, n_episodes, seed=seed)
     proposal, pairs = CommandProposal(buf, T_max), PairPool()
     hops = generate_hops(world, pi, buf, proposal, n_hops, T_max, eps, gen=gen)
     val = generate_hops(world, pi, buf, proposal, n_hops // 8, T_max, eps, gen=gen)
 
-    om = OptionModel(2, hidden=256)
+    if om_kind == 'flow':
+        om = FlowOptionModel(2, hidden=256, depth=3, scale=buf.latent_std().clamp(min=1e-3), n_steps=6)
+    else:
+        om = OptionModel(2, hidden=256)
     dH = QuasimetricHead(2, hidden=256, emb=64, components=8)
+    dH_target = copy.deepcopy(dH).requires_grad_(False) if dH_loss == 'smdp_td' else None
     qrl = QuasimetricHead(2, hidden=256, emb=64, components=8)
     opt = torch.optim.AdamW(om.parameters(), lr=1e-3)
     opt_h = torch.optim.AdamW(dH.parameters(), lr=1e-3)
     dual = QRLDual()
     opt_l = torch.optim.Adam(dual.parameters(), lr=1e-2)
+
+    ch_hops, ch_steps = None, None
+    if chained_hops > 0:
+        ch_hops, ch_steps = generate_chained_hops(
+            world, pi, buf, proposal, chained_hops, T_max, eps, chain_len=2, gen=gen,
+            return_steps=(om_chain_weight > 0.0),
+        )
 
     def train(hops, n):
         keep = label_mask(hops, None)
@@ -54,9 +67,17 @@ def run(n_episodes=300, n_hops=30000, steps=3000, rounds=0, n_tasks=32, T_max=12
         dH.train()
         for s in range(n):
             idx = torch.randint(len(hops), (512,), generator=gen)
-            option_step(om, opt, hops, idx, keep)
+            ch_idx = (torch.randint(len(ch_hops), (min(512, len(ch_hops)),), generator=gen)
+                      if ch_hops is not None and len(ch_hops) > 0 else None)
+            option_step(om, opt, hops, idx, keep,
+                        chain_steps=ch_steps, chain_idx=ch_idx, w_chain=om_chain_weight, gen=gen)
             if s % 2 == 0:
-                dH_step(dH, dual, opt_h, opt_l, hops, idx, buf, T_max, gen=gen, margin=3 * T_max, eps=0.5)
+                if dH_loss == 'smdp_td':
+                    dH_smdp_step(dH, dH_target, opt_h, hops, idx, buf, eps, gen=gen,
+                                 chained=ch_hops, chained_idx=ch_idx, expectile=0.85, gamma=0.98)
+                else:
+                    dH_step(dH, dual, opt_h, opt_l, hops, idx, buf, T_max, gen=gen,
+                            chained=ch_hops, chained_idx=ch_idx, margin=3 * T_max, eps=0.5)
         om.eval()
         dH.eval()
 
@@ -130,12 +151,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--fast', action='store_true')
     ap.add_argument('--rounds', type=int, default=0)
+    ap.add_argument('--om-kind', default='mlp', choices=('mlp', 'flow'))
+    ap.add_argument('--dH-loss', default='qrl', choices=('qrl', 'smdp_td'))
+    ap.add_argument('--chained-hops', type=int, default=0)
+    ap.add_argument('--om-chain-weight', type=float, default=0.0)
+    ap.add_argument('--teleport', action='store_true')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
+    kw = dict(rounds=args.rounds, seed=args.seed, om_kind=args.om_kind, dH_loss=args.dH_loss,
+              chained_hops=args.chained_hops, om_chain_weight=args.om_chain_weight,
+              teleport=args.teleport)
     if args.fast:
-        run(n_hops=15000, steps=1500, rounds=args.rounds, seed=args.seed)
+        run(n_hops=15000, steps=1500, **kw)
     else:
-        run(rounds=args.rounds, seed=args.seed)
+        run(**kw)
 
 
 if __name__ == '__main__':

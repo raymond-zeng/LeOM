@@ -65,25 +65,35 @@ def hop_qrl_step(head, dual, hops: Hops, buffer, gen=None, same_traj_frac=0.5,
 
 def hop_smdp_td_step(head, target_head, hops: Hops, buffer, eps: float, gen=None,
                      chained: Hops | None = None, expectile: float = 0.8,
-                     gamma: float = 0.99, p_land: float = 0.25, p_cmd: float = 0.25):
+                     gamma: float = 0.99, p_land: float = 0.20, p_cmd: float = 0.15,
+                     p_future: float = 0.25, future_p: float = 0.05):
     """Rung 5 (SMDP Expectile-TD): directed controller-time Bellman backup on
-    `QuasimetricHead` over imagined hops.
+    `QuasimetricHead` (or `ResidualQuasimetricHead`) over imagined hops.
 
-    Goals mix three sources:
+    Goals mix four sources:
       - `p_land`: hindsight landing (or reached command) with is_goal=True,
         anchoring 1-hop duration d_H(z0, landing) -> (1 - gamma^tau)/(1 - gamma).
       - `p_cmd`: the hop's own command (including unreached commands, backed up
         via multi-hop TD rather than falsely pushed to margin=200).
-      - remaining `1 - p_land - p_cmd`: random buffer states for global multi-hop
-        coverage (including unreachable / backward goals -> 1 / (1 - gamma)).
+      - `p_future`: geometric same-trajectory future goals (k ~ Geom(future_p),
+        just like HilbertTrainer) for hops with `start_row >= 0`, giving dense
+        mid- and long-range on-trajectory supervision so d_H does not compress
+        far distances.
+      - remaining `1 - p_land - p_cmd - p_future`: random buffer states for
+        global multi-hop coverage (including unreachable / backward goals -> 1/(1-gamma)).
     """
     z0, cmd, land, tau, ok = hops.z0, hops.command, hops.landing, hops.tau, hops.success
+    srow = hops.start_row
     if chained is not None and len(chained) > 0:
         z0 = torch.cat([z0, chained.z0])
         cmd = torch.cat([cmd, chained.command])
         land = torch.cat([land, chained.landing])
         tau = torch.cat([tau, chained.tau])
         ok = torch.cat([ok, chained.success])
+        if srow is not None and chained.start_row is not None:
+            srow = torch.cat([srow, chained.start_row])
+        elif srow is not None:
+            srow = torch.cat([srow, torch.full((len(chained),), -1, dtype=srow.dtype, device=srow.device)])
 
     B, dev = len(z0), z0.device
     g_dev = gen.device if gen is not None else dev
@@ -92,6 +102,19 @@ def hop_smdp_td_step(head, target_head, hops: Hops, buffer, eps: float, gen=None
     # Default: random buffer goals
     g = buffer.z[buffer.random_rows(B, gen)]
     is_goal = (land - g).norm(dim=-1) < eps
+
+    # Trajectory-future goals (when hop start_row is known on buffer)
+    if p_future > 0.0 and srow is not None:
+        m_fut = (u >= p_land + p_cmd) & (u < p_land + p_cmd + p_future) & (srow >= 0)
+        if m_fut.any():
+            idx_f = m_fut.nonzero().squeeze(-1)
+            k_fut = torch.distributions.Geometric(probs=torch.tensor(future_p)).sample((len(idx_f),)).long().to(dev) + 1
+            f_rows = buffer.future(srow[idx_f], k_fut)
+            g_fut = buffer.z[f_rows]
+            g = g.clone()
+            g[idx_f] = g_fut
+            is_goal = is_goal.clone()
+            is_goal[idx_f] = (land[idx_f] - g_fut).norm(dim=-1) < eps
 
     # Command goals (ok commands arrived within eps -> is_goal=True; ~ok backed up)
     m_cmd = (u >= p_land) & (u < p_land + p_cmd)

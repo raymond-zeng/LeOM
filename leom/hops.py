@@ -25,6 +25,7 @@ class Hops:
     success: torch.Tensor  # (B,) bool
     unc: torch.Tensor  # (B,) summed uncertainty
     source: torch.Tensor | None = None  # (B,) index into SOURCES
+    start_row: torch.Tensor | None = None  # (B,) dataset buffer row index (-1 for off-buffer starts)
 
     def cat(self, other: 'Hops') -> 'Hops':
         f = lambda a, b: None if a is None else torch.cat([a, b])
@@ -279,14 +280,16 @@ def generate_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandP
         rows = buffer.sample_rows(b - nb, buffer.history, buffer.history - 1, gen)
         window, start = buffer.window(rows)
         c, src = proposal.sample(start, gen)
+        srow = start
         if nb:
             pw, pc = pairs.sample(nb, gen)
             if pw.z.size(1) == window.z.size(1):
                 window = Window(torch.cat([window.z, pw.z]), torch.cat([window.a, pw.a]))
                 c = torch.cat([c, pc])
                 src = torch.cat([src, torch.full((nb,), SOURCES.index('planner'), device=src.device)])
+                srow = torch.cat([srow, torch.full((nb,), -1, dtype=start.dtype, device=start.device)])
         land, tau, ok, unc = imagine(lowlevel, controller, window, c, T_max, eps, uncertainty)
-        h = Hops(window.last, c, land, tau, ok, unc, src)
+        h = Hops(window.last, c, land, tau, ok, unc, src, srow)
         out = h if out is None else out.cat(h)
     return out
 
@@ -294,15 +297,17 @@ def generate_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandP
 @torch.no_grad()
 def generate_chained_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandProposal,
                           n: int, T_max: int, eps: float, chain_len: int = 2, batch: int = 1024,
-                          gen=None) -> tuple[Hops, Hops]:
+                          gen=None, return_steps: bool = False):
     """Generate chained multi-hop rollouts.
     
     Returns:
         chained_hops: Hops spanning (z0 -> final landing) with tau = sum(tau_k)
-        constituent_hops: Hops containing all individual sub-hops
+        constituent_hops: Hops containing all individual sub-hops (or list[Hops]
+            of length `chain_len` aligned by episode index when `return_steps=True`)
     """
     chained_out = None
     constituent_out = None
+    step_outs = [None] * chain_len if return_steps else None
     
     for i in range(0, n, batch):
         b = min(batch, n - i)
@@ -311,9 +316,15 @@ def generate_chained_hops(lowlevel, controller, buffer: LatentBuffer, proposal: 
         commands = proposal.sample_chain(start, chain_len=chain_len, gen=gen)
         
         ch, singles = imagine_chain(lowlevel, controller, window, commands, T_max, eps)
+        ch.start_row = start
         
         chained_out = ch if chained_out is None else chained_out.cat(ch)
-        for s in singles:
-            constituent_out = s if constituent_out is None else constituent_out.cat(s)
+        if return_steps:
+            for k, s in enumerate(singles):
+                s.start_row = start if k == 0 else torch.full_like(start, -1)
+                step_outs[k] = s if step_outs[k] is None else step_outs[k].cat(s)
+        else:
+            for s in singles:
+                constituent_out = s if constituent_out is None else constituent_out.cat(s)
             
-    return chained_out, constituent_out
+    return (chained_out, step_outs) if return_steps else (chained_out, constituent_out)

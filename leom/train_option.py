@@ -29,7 +29,7 @@ from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_ato
 from leom.controller import Weakened, make_controller
 from leom.data import LatentBuffer
 from leom.distance import make_cost
-from leom.heads import OptionEnsemble, OptionModel, QuasimetricHead
+from leom.heads import FlowOptionModel, OptionEnsemble, OptionModel, QuasimetricHead, ResidualQuasimetricHead
 from leom.hops import SOURCES, CommandProposal, PairPool, generate_hops, generate_chained_hops
 from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import load_lewm
@@ -43,10 +43,13 @@ from leom.train_subgoal import load_subgoal, subgoal_checkpoint
 
 
 def build_controller(args, ll, heads, buf):
+    ctrl_kw = ({'samples': args.cem_samples, 'iters': args.cem_iters, 'horizon': args.cem_horizon}
+               if 'cem' in args.controller
+               else {'n_samples': getattr(args, 'pi_samples', 1),
+                     'select_radius': getattr(args, 'pi_select_radius', 0.0)})
     ctrl = make_controller(
         'head' if args.controller == 'weak' else args.controller, ll, heads.get('controller'),
-        **({'samples': args.cem_samples, 'iters': args.cem_iters, 'horizon': args.cem_horizon}
-           if 'cem' in args.controller else {}),
+        **ctrl_kw,
     )
     if args.controller == 'weak':
         dims = [int(d) for d in args.weak_disable.split(',') if d]
@@ -98,6 +101,10 @@ def main():
     ap.add_argument('--cem-samples', type=int, default=64)
     ap.add_argument('--cem-iters', type=int, default=2)
     ap.add_argument('--cem-horizon', type=int, default=3)
+    ap.add_argument('--pi-samples', type=int, default=1,
+                    help='FlowActionHead best-of-M 1-step world-model selection during hop generation')
+    ap.add_argument('--pi-select-radius', type=float, default=0.0,
+                    help='apply --pi-samples only within this latent radius of command (0: always)')
     # hops
     ap.add_argument('--T-max', type=int, default=8, help='predictor steps; keep within accurate rollouts')
     ap.add_argument('--eps', type=float, default=None, help='arrival radius; default: data.EPS_SCALE x median block gap')
@@ -139,6 +146,12 @@ def main():
     ap.add_argument('--subgoal-awr-beta', type=float, default=2.0)
     ap.add_argument('--subgoal-goal-max', type=int, default=40)
     # models
+    ap.add_argument('--om-kind', default='mlp', choices=('mlp', 'flow'),
+                    help='mlp: OptionModel (Gaussian/mean); flow: FlowOptionModel (distributional OT-CFM landing)')
+    ap.add_argument('--om-flow-steps', type=int, default=6, help='Euler steps for --om-kind flow')
+    ap.add_argument('--om-depth', type=int, default=3)
+    ap.add_argument('--om-chain-weight', type=float, default=0.0,
+                    help='compositional multi-hop supervision weight for O(z, c) using --chained-hops (0: off)')
     ap.add_argument('--n-modes', type=int, default=1)
     ap.add_argument('--hidden', type=int, default=1024)
     ap.add_argument('--batch', type=int, default=1024)
@@ -148,6 +161,8 @@ def main():
     # push-up saturation in blocks, as d_psi's in train_heads: at 4 x T_max (32) the
     # push stopped before goals 20-30 blocks away were ordered (Spearman fell to 0.31)
     ap.add_argument('--qrl-margin', type=float, default=200.0)
+    ap.add_argument('--dH-kind', default='qmet', choices=('qmet', 'residual'),
+                    help='qmet: standalone QuasimetricHead; residual: frozen Hilbert base + directed QuasimetricHead residual')
     ap.add_argument('--dH-loss', default='qrl', choices=('qrl', 'smdp_td'),
                     help='objective for controller-time quasimetric d_H: qrl or smdp_td (expectile option-Bellman TD)')
     ap.add_argument('--dH-expectile', type=float, default=0.8,
@@ -156,6 +171,8 @@ def main():
                     help='per-step discount factor for --dH-loss smdp_td')
     ap.add_argument('--dH-tau-ema', type=float, default=0.005,
                     help='target EMA rate for --dH-loss smdp_td')
+    ap.add_argument('--dH-p-future', type=float, default=0.25,
+                    help='trajectory-future goal fraction in --dH-loss smdp_td')
     ap.add_argument('--ensemble', type=int, default=1,
                     help='number of bootstrapped OptionModels in OptionEnsemble')
     ap.add_argument('--bootstrap-frac', type=float, default=0.75,
@@ -181,17 +198,30 @@ def main():
     unc = ens.disagreement if ens is not None and args.u_max_q < 1 else None
 
     D = buf.latent_dim
+    om_scale = buf.latent_std().clamp(min=1e-3)
+    def _make_om():
+        if args.om_kind == 'flow':
+            return FlowOptionModel(D, hidden=args.hidden, depth=args.om_depth,
+                                   n_modes=args.n_modes, scale=om_scale,
+                                   n_steps=args.om_flow_steps).to(dev)
+        return OptionModel(D, hidden=args.hidden, depth=args.om_depth, n_modes=args.n_modes).to(dev)
+
     if args.ensemble > 1:
         models = []
         for e in range(args.ensemble):
             with torch.random.fork_rng(devices=[dev] if dev.type == 'cuda' else []):
                 torch.manual_seed(args.seed + 1009 * e)
-                models.append(OptionModel(D, hidden=args.hidden, n_modes=args.n_modes).to(dev))
+                models.append(_make_om())
         om = OptionEnsemble(models).to(dev)
     else:
         models = None
-        om = OptionModel(D, hidden=args.hidden, n_modes=args.n_modes).to(dev)
-    dH = QuasimetricHead(D).to(dev)
+        om = _make_om()
+    if args.dH_kind == 'residual':
+        if 'hilbert' not in heads:
+            raise SystemExit('--dH-kind residual requires a hilbert head in --heads')
+        dH = ResidualQuasimetricHead(D, base=copy.deepcopy(heads['hilbert'])).to(dev)
+    else:
+        dH = QuasimetricHead(D).to(dev)
     if args.init:
         ck = torch.load(args.init, map_location=dev, weights_only=False)
         if 'option_ensemble' in ck and models is not None:
@@ -274,7 +304,7 @@ def main():
     if args.adapt_subgoal:
         parts['proposer'] = proposer
         parts['opt_subgoal'] = opt_subgoal
-    pools, chained_pools, step, u_max, start = [], [], 0, float('inf'), 1
+    pools, chained_pools, chain_steps_pools, step, u_max, start = [], [], [], 0, float('inf'), 1
     if state_path.exists():  # rerun after a timed-out job: continue after the last round
         st = torch.load(state_path, map_location=dev, weights_only=True)
         for k, m in parts.items():
@@ -310,13 +340,25 @@ def main():
         keep = label_mask(hops, u_max)
         
         chained_hops = None
+        chain_steps = None
         if args.chained_hops > 0:
-            new_chained, _ = generate_chained_hops(ll, pi, buf, proposal, args.chained_hops, T, eps,
-                                                   chain_len=args.chain_len, gen=gen)
+            need_steps = args.om_chain_weight > 0.0
+            new_chained, new_steps = generate_chained_hops(
+                ll, pi, buf, proposal, args.chained_hops, T, eps,
+                chain_len=args.chain_len, gen=gen, return_steps=need_steps,
+            )
             chained_pools = (chained_pools + [new_chained])[-args.keep_pools:]
             chained_hops = chained_pools[0]
             for cp in chained_pools[1:]:
                 chained_hops = chained_hops.cat(cp)
+            if need_steps:
+                chain_steps_pools = (chain_steps_pools + [new_steps])[-args.keep_pools:]
+                chain_steps = []
+                for k_step in range(len(chain_steps_pools[0])):
+                    hk = chain_steps_pools[0][k_step]
+                    for sp in chain_steps_pools[1:]:
+                        hk = hk.cat(sp[k_step])
+                    chain_steps.append(hk)
 
         member_pools = None
         if models is not None:
@@ -330,24 +372,29 @@ def main():
         for _ in range(args.steps_per_round):
             step += 1
             idx = torch.randint(len(hops), (args.batch,), generator=gen).to(dev)
+            ch_idx = None
+            if chained_hops is not None and len(chained_hops) > 0:
+                ch_idx = torch.randint(len(chained_hops), (min(args.batch, len(chained_hops)),), generator=gen).to(dev)
             if models is not None:
                 st = {}
                 for e, (m_e, opt_e) in enumerate(zip(models, opts_om)):
                     mp = member_pools[e]
                     idx_e = mp[torch.randint(len(mp), (args.batch,), generator=gen).to(dev)]
-                    st_e = option_step(m_e, opt_e, hops, idx_e, keep, args.w_tau)
+                    st_e = option_step(m_e, opt_e, hops, idx_e, keep, args.w_tau,
+                                       chain_steps=chain_steps, chain_idx=ch_idx,
+                                       w_chain=args.om_chain_weight, gen=gen)
                     if e == 0:
                         st = st_e
             else:
-                st = option_step(om, opt_om, hops, idx, keep, args.w_tau)
-            ch_idx = None
-            if chained_hops is not None and len(chained_hops) > 0:
-                ch_idx = torch.randint(len(chained_hops), (min(args.batch, len(chained_hops)),), generator=gen).to(dev)
+                st = option_step(om, opt_om, hops, idx, keep, args.w_tau,
+                                 chain_steps=chain_steps, chain_idx=ch_idx,
+                                 w_chain=args.om_chain_weight, gen=gen)
             if args.dH_loss == 'smdp_td':
                 st.update(dH_smdp_step(
                     dH, dH_target, opt_dH, hops, idx, buf, eps, gen,
                     chained=chained_hops, chained_idx=ch_idx, keep=keep,
                     expectile=args.dH_expectile, gamma=args.dH_gamma, tau_ema=args.dH_tau_ema,
+                    p_future=args.dH_p_future,
                 ))
             else:
                 st.update(dH_step(dH, dual, opt_dH, dual_opt, hops, idx, buf, T, args.fail_penalty,
@@ -391,8 +438,10 @@ def main():
             'option_model': (models[0] if models is not None else om).state_dict(),
             'dH': dH.state_dict(),
             'cfg': {'latent_dim': D, 'hidden': args.hidden, 'n_modes': args.n_modes,
+                    'om_kind': args.om_kind, 'om_depth': args.om_depth,
+                    'om_flow_steps': args.om_flow_steps,
                     'T_max': T, 'eps': eps, 'u_max': u_max,
-                    'dH_loss': args.dH_loss, 'dH_gamma': args.dH_gamma,
+                    'dH_kind': args.dH_kind, 'dH_loss': args.dH_loss, 'dH_gamma': args.dH_gamma,
                     'ensemble': args.ensemble},
             'args': vars(args),
         }
@@ -414,13 +463,24 @@ def main():
                      **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 
+def _build_option_member(c: dict):
+    om_kind = c.get('om_kind', 'mlp')
+    if om_kind == 'flow':
+        return FlowOptionModel(
+            c['latent_dim'], hidden=c['hidden'], depth=c.get('om_depth', 3),
+            n_modes=c['n_modes'], n_steps=c.get('om_flow_steps', 6),
+        )
+    return OptionModel(c['latent_dim'], hidden=c['hidden'], depth=c.get('om_depth', 3),
+                       n_modes=c['n_modes'])
+
+
 def _load_single_option(path):
     ck = torch.load(path, map_location='cpu', weights_only=False)
     c = ck['cfg']
     if 'option_ensemble' in ck:
         ms = []
         for sd in ck['option_ensemble']:
-            m = OptionModel(c['latent_dim'], hidden=c['hidden'], n_modes=c['n_modes'])
+            m = _build_option_member(c)
             m.load_state_dict(sd)
             ms.append(m)
         om = OptionEnsemble(ms)
@@ -429,9 +489,10 @@ def _load_single_option(path):
             om.logit_bias.fill_(ck['cal']['logit_bias'])
             om.unc_alpha.fill_(ck['cal']['unc_alpha'])
     else:
-        om = OptionModel(c['latent_dim'], hidden=c['hidden'], n_modes=c['n_modes'])
+        om = _build_option_member(c)
         om.load_state_dict(ck['option_model'])
-    dH = QuasimetricHead(c['latent_dim'])
+    dH_kind = c.get('dH_kind', 'qmet')
+    dH = ResidualQuasimetricHead(c['latent_dim']) if dH_kind == 'residual' else QuasimetricHead(c['latent_dim'])
     dH.load_state_dict(ck['dH'])
     return om, dH, c
 

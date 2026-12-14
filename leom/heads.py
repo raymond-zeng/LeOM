@@ -95,6 +95,40 @@ class HilbertHead(nn.Module):
         return (self.phi(z) - self.phi(g)).norm(dim=-1)
 
 
+class ResidualQuasimetricHead(nn.Module):
+    """Hybrid directed quasimetric: d(z, g) = alpha * base(z, g) + delta(z, g).
+
+    Combines a frozen smooth long-range metric base (e.g., `HilbertHead`) with
+    a trainable directed `QuasimetricHead` residual `delta` initialized near
+    zero. Because `alpha > 0` and both terms satisfy `d(x, x) = 0` and the
+    triangle inequality, their sum is strictly a directed quasimetric:
+      - Nominally (when controller time ~ data time), `delta ~ 0` and it retains
+        Hilbert's full long-range ordering.
+      - Under controller shift (weakened pi, CEM swap, one-way doors), `delta`
+        learns asymmetric controller-time penalties in imagination.
+    """
+
+    def __init__(self, latent_dim: int, base: nn.Module | None = None,
+                 hidden: int = 512, emb: int = 256, kind: str = 'iqe',
+                 components: int = 16, depth: int = 2, init_residual_log_scale: float = -4.0):
+        super().__init__()
+        self.base = base if base is not None else HilbertHead(latent_dim)
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        self.delta = QuasimetricHead(latent_dim, hidden=hidden, emb=emb,
+                                     kind=kind, components=components, depth=depth)
+        with torch.no_grad():
+            self.delta.scale.fill_(init_residual_log_scale)
+        # softplus(raw_base_scale) starts at 1.0
+        self.raw_base_scale = nn.Parameter(torch.tensor(float(math.log(math.expm1(1.0)))))
+
+    def forward(self, z, g):
+        with torch.no_grad():
+            b = self.base(z, g)
+        alpha = F.softplus(self.raw_base_scale)
+        return alpha * b + self.delta(z, g)
+
+
 # ---------------------------------------------------------------------------
 # grounding heads
 # ---------------------------------------------------------------------------
@@ -137,6 +171,111 @@ class GoalActionHead(nn.Module):
     def forward(self, z, g):
         a = self.net(torch.cat([z, g, g - z], -1))
         return self.a_max * torch.tanh(a / self.a_max)
+
+
+class FlowActionHead(nn.Module):
+    """Conditional Flow Matching (OT-CFM) multimodal controller p(a | z, g).
+
+    Replaces single-mode MSE `GoalActionHead` and eliminates task-specific
+    displacement/odometry finishers (`HomingFinisher`):
+      - Multimodal action distribution avoids averaging conflicting trajectories.
+      - Multiscale goal-residual conditioning (`g - z`, unit direction
+        `(g - z) / (||g - z|| + eps)`, and `log(||g - z|| + eps)`) keeps the
+        controller sharp both far away and inside the near-goal radius.
+      - Drop-in compatible with `GoalActionHead` via `forward(z, g)`.
+    """
+
+    def __init__(self, latent_dim: int, action_dim: int, hidden: int = 1024,
+                 depth: int = 3, a_max: float = 3.0, n_steps: int = 8,
+                 temp: float = 1.0, time_dim: int = 64):
+        super().__init__()
+        self.latent_dim = latent_dim
+        self.action_dim = action_dim
+        self.hidden = hidden
+        self.depth = depth
+        self.a_max = a_max
+        self.n_steps = n_steps
+        self.temp = temp
+        self.time_dim = time_dim
+
+        # [z, g, g - z, dir(g - z), log(||g - z|| + 1e-3)] -> 4*D + 1
+        self.cond_enc = nn.Sequential(
+            nn.Linear(4 * latent_dim + 1, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+        )
+        self.x_proj = nn.Linear(action_dim, hidden)
+        self.time_emb = nn.Sequential(
+            _SinusoidalTimeEmbedding(time_dim),
+            nn.Linear(time_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+        )
+        self.blocks = nn.ModuleList(_AdaResBlock(hidden) for _ in range(depth))
+        self.out_norm = nn.LayerNorm(hidden)
+        self.out_proj = nn.Linear(hidden, action_dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def _encode_cond(self, z: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        gz = g - z
+        dist = gz.norm(dim=-1, keepdim=True)
+        direction = gz / (dist + 1e-3)
+        log_dist = torch.log(dist + 1e-3)
+        return self.cond_enc(torch.cat([z, g, gz, direction, log_dist], dim=-1))
+
+    def velocity(self, a_t: torch.Tensor, t: torch.Tensor, h_cond: torch.Tensor) -> torch.Tensor:
+        t_emb = self.time_emb(t)
+        h = h_cond + self.x_proj(a_t)
+        for blk in self.blocks:
+            h = blk(h, t_emb)
+        return self.out_proj(self.out_norm(h))
+
+    def loss(self, z: torch.Tensor, g: torch.Tensor, target_a: torch.Tensor,
+             weights: torch.Tensor | None = None, gen=None) -> torch.Tensor:
+        B = z.size(0)
+        a1 = target_a.clamp(-self.a_max, self.a_max)
+        if gen is not None:
+            a0 = torch.randn(a1.shape, generator=gen, device=gen.device, dtype=a1.dtype).to(a1.device)
+            t = torch.rand((B, 1), generator=gen, device=gen.device, dtype=a1.dtype).to(a1.device)
+        else:
+            a0 = torch.randn_like(a1)
+            t = torch.rand((B, 1), device=a1.device, dtype=a1.dtype)
+        at = (1.0 - t) * a0 + t * a1
+        u = a1 - a0
+        h_cond = self._encode_cond(z, g)
+        v = self.velocity(at, t, h_cond)
+        per_sample = (v - u).pow(2).mean(dim=-1)
+        if weights is not None:
+            w = weights.to(per_sample.dtype).clamp(min=0.0)
+            return (w * per_sample).sum() / w.sum().clamp(min=1e-8)
+        return per_sample.mean()
+
+    def sample(self, z: torch.Tensor, g: torch.Tensor, steps: int | None = None,
+               temp: float | None = None, gen=None, chunk: int = 32768) -> torch.Tensor:
+        steps = self.n_steps if steps is None else steps
+        temp = self.temp if temp is None else temp
+        if len(z) > chunk:
+            return torch.cat([
+                self.sample(z[i:i + chunk], g[i:i + chunk], steps=steps, temp=temp, gen=gen, chunk=chunk)
+                for i in range(0, len(z), chunk)
+            ])
+        B = z.size(0)
+        h_cond = self._encode_cond(z, g)
+        if temp == 0.0:
+            a = torch.zeros((B, self.action_dim), device=z.device, dtype=z.dtype)
+        elif gen is not None:
+            a = torch.randn((B, self.action_dim), generator=gen, device=gen.device, dtype=z.dtype).to(z.device) * temp
+        else:
+            a = torch.randn((B, self.action_dim), device=z.device, dtype=z.dtype) * temp
+        dt = 1.0 / max(1, steps)
+        for i in range(steps):
+            t = torch.full((B, 1), i * dt, device=z.device, dtype=z.dtype)
+            a = a + dt * self.velocity(a, t, h_cond)
+        return self.a_max * torch.tanh(a / self.a_max)
+
+    def forward(self, z: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        return self.sample(z, g)
 
 
 class OdometryHead(nn.Module):
@@ -457,6 +596,149 @@ class OptionModel(nn.Module):
             return land[:, 0]
         w = mode_logits.softmax(-1)
         return (w[..., None] * land).sum(1)
+
+
+class FlowOptionModel(nn.Module):
+    """Distributional option model O(z, c) -> (p(z_land | z, c), tau, p_logit).
+
+    Uses Conditional Flow Matching (OT-CFM) to predict sharp, on-manifold,
+    multimodal landing distributions for long-horizon options (e.g., T_max=16..24
+    or stochastic/bimodal dynamics), while predicting scalar duration `tau` and
+    success logit `p_logit` from the shared (z, c, c - z) trunk.
+
+    Drop-in compatible with `OptionModel` and `OptionEnsemble`.
+    """
+
+    def __init__(self, latent_dim: int, hidden: int = 1024, depth: int = 3,
+                 n_modes: int = 1, scale: torch.Tensor | float = 1.0,
+                 n_steps: int = 6, temp: float = 1.0, time_dim: int = 64):
+        super().__init__()
+        self.latent_dim = latent_dim
+        self.hidden = hidden
+        self.depth = depth
+        self.n_modes = max(1, int(n_modes))
+        self.n_steps = n_steps
+        self.temp = temp
+        self.time_dim = time_dim
+        sc = torch.as_tensor(scale, dtype=torch.float32)
+        if sc.ndim == 0:
+            sc = sc.expand(latent_dim).clone()
+        self.register_buffer('scale', sc.clamp(min=1e-3))
+
+        self.cond_enc = nn.Sequential(
+            nn.Linear(3 * latent_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+        )
+        self.scalar_out = nn.Linear(hidden, 2)  # log tau, p logit
+        self.x_proj = nn.Linear(latent_dim, hidden)
+        self.time_emb = nn.Sequential(
+            _SinusoidalTimeEmbedding(time_dim),
+            nn.Linear(time_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+        )
+        self.blocks = nn.ModuleList(_AdaResBlock(hidden) for _ in range(depth))
+        self.out_norm = nn.LayerNorm(hidden)
+        self.out_proj = nn.Linear(hidden, latent_dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def _encode_cond(self, z: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        return self.cond_enc(torch.cat([z, c, c - z], dim=-1))
+
+    def velocity(self, r_t: torch.Tensor, t: torch.Tensor, h_cond: torch.Tensor) -> torch.Tensor:
+        t_emb = self.time_emb(t)
+        h = h_cond + self.x_proj(r_t)
+        for blk in self.blocks:
+            h = blk(h, t_emb)
+        return self.out_proj(self.out_norm(h))
+
+    def loss(self, z: torch.Tensor, c: torch.Tensor, landing: torch.Tensor,
+             tau: torch.Tensor, success: torch.Tensor, keep: torch.Tensor,
+             w_tau: float = 0.1, gen=None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        B = z.size(0)
+        h_cond = self._encode_cond(z, c)
+        o = self.scalar_out(h_cond)
+        pred_tau = 1.0 + F.softplus(o[:, 0])
+        p_logit = o[:, 1]
+
+        r1 = (landing - z) / self.scale
+        if gen is not None:
+            r0 = torch.randn(r1.shape, generator=gen, device=gen.device, dtype=r1.dtype).to(r1.device)
+            t = torch.rand((B, 1), generator=gen, device=gen.device, dtype=r1.dtype).to(r1.device)
+        else:
+            r0 = torch.randn_like(r1)
+            t = torch.rand((B, 1), device=r1.device, dtype=r1.dtype)
+        rt = (1.0 - t) * r0 + t * r1
+        u = r1 - r0
+        v = self.velocity(rt, t, h_cond)
+        l_land = (v - u).pow(2).mean(dim=-1)
+        l_tau = (pred_tau - tau).abs()
+        l_p = F.binary_cross_entropy_with_logits(p_logit, success.float(), reduction='none')
+
+        w = keep.float()
+        denom = w.sum().clamp(min=1.0)
+        terms = {
+            'land': (w * l_land).sum() / denom,
+            'tau': (w * l_tau).sum() / denom,
+            'p': (w * l_p).sum() / denom,
+        }
+        return terms['land'] + w_tau * terms['tau'] + terms['p'], terms
+
+    def sample_landings(self, z: torch.Tensor, c: torch.Tensor, n_samples: int = 1,
+                        steps: int | None = None, temp: float | None = None,
+                        gen=None, h_cond: torch.Tensor | None = None,
+                        chunk: int = 32768) -> torch.Tensor:
+        """Draw `n_samples` on-manifold landings per (z, c) -> (B, n_samples, D)."""
+        B = z.size(0)
+        M = max(1, int(n_samples))
+        steps = self.n_steps if steps is None else steps
+        temp = self.temp if temp is None else temp
+        if B * M > chunk and B > 1:
+            bs = max(1, chunk // M)
+            return torch.cat([
+                self.sample_landings(
+                    z[i:i + bs], c[i:i + bs], n_samples=M, steps=steps, temp=temp, gen=gen,
+                    h_cond=None if h_cond is None else h_cond[i:i + bs], chunk=chunk,
+                )
+                for i in range(0, B, bs)
+            ], dim=0)
+        if h_cond is None:
+            h_cond = self._encode_cond(z, c)
+        h_rep = h_cond.repeat_interleave(M, 0) if M > 1 else h_cond
+        N = B * M
+        if temp == 0.0:
+            r = torch.zeros((N, self.latent_dim), device=z.device, dtype=z.dtype)
+        elif gen is not None:
+            r = torch.randn((N, self.latent_dim), generator=gen, device=gen.device, dtype=z.dtype).to(z.device) * temp
+        else:
+            r = torch.randn((N, self.latent_dim), device=z.device, dtype=z.dtype) * temp
+        dt = 1.0 / max(1, steps)
+        for i in range(steps):
+            t = torch.full((N, 1), i * dt, device=z.device, dtype=z.dtype)
+            r = r + dt * self.velocity(r, t, h_rep)
+        z_rep = z.repeat_interleave(M, 0) if M > 1 else z
+        return (z_rep + r * self.scale).view(B, M, self.latent_dim)
+
+    def forward(self, z: torch.Tensor, c: torch.Tensor,
+                steps: int | None = None, temp: float | None = None) -> dict[str, torch.Tensor]:
+        h_cond = self._encode_cond(z, c)
+        o = self.scalar_out(h_cond)
+        tau = 1.0 + F.softplus(o[:, 0])
+        landings = self.sample_landings(z, c, n_samples=self.n_modes, steps=steps,
+                                        temp=temp, h_cond=h_cond)
+        mode_logits = z.new_zeros((z.size(0), self.n_modes))
+        return {
+            'landings': landings,  # (B, K, D)
+            'mode_logits': mode_logits,  # (B, K)
+            'landing': landings[:, 0],  # sharp on-manifold sample (never a blurred mode average)
+            'tau': tau,
+            'p_logit': o[:, 1],
+        }
 
 
 class OptionEnsemble(nn.Module):

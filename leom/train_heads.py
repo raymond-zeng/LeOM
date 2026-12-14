@@ -35,7 +35,7 @@ from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_ato
 from leom.controller import HeadController
 from leom.data import EPS_SCALE, LatentBuffer
 from leom.distance import HilbertTrainer, data_qrl_step
-from leom.heads import (DynamicsEnsemble, GoalActionHead, HilbertHead,
+from leom.heads import (DynamicsEnsemble, FlowActionHead, GoalActionHead, HilbertHead,
                         InverseDynamicsHead, QuasimetricHead)
 from leom.hops import imagine
 from leom.losses import LossRegistry, QRLDual
@@ -71,7 +71,17 @@ def near_goal_targets(buf, cs, rows, later, a, eps, step_max, lowlevel=None):
 def build_heads(D, A, names, cfg):
     h = {}
     if 'controller' in names:
-        h['controller'] = GoalActionHead(D, A, hidden=cfg['ctrl_hidden'])
+        ctrl_kind = cfg.get('ctrl_kind', 'mlp')
+        if ctrl_kind == 'flow':
+            h['controller'] = FlowActionHead(
+                D, A, hidden=cfg['ctrl_hidden'],
+                depth=cfg.get('ctrl_depth', 3),
+                n_steps=cfg.get('ctrl_flow_steps', 8),
+                temp=cfg.get('ctrl_flow_temp', 1.0),
+            )
+        else:
+            h['controller'] = GoalActionHead(D, A, hidden=cfg['ctrl_hidden'],
+                                             depth=cfg.get('ctrl_depth', 3))
     if 'qrl' in names:
         h['qrl'] = QuasimetricHead(D, kind=cfg['qmet'])
     if 'hilbert' in names:
@@ -154,7 +164,15 @@ def main():
                          "the demonstrator's block (checked)")
     ap.add_argument('--base', help='heads checkpoint: heads in --heads start from its weights, its others are copied to --out')
     ap.add_argument('--qmet', default='iqe', choices=('iqe', 'mrn'))
+    ap.add_argument('--ctrl-kind', default='mlp', choices=('mlp', 'flow'),
+                    help='mlp: deterministic GoalActionHead; flow: multimodal FlowActionHead (OT-CFM)')
     ap.add_argument('--ctrl-hidden', type=int, default=1024)
+    ap.add_argument('--ctrl-depth', type=int, default=3)
+    ap.add_argument('--ctrl-flow-steps', type=int, default=8, help='Euler steps for --ctrl-kind flow')
+    ap.add_argument('--ctrl-flow-temp', type=float, default=1.0, help='sampling temp for --ctrl-kind flow')
+    ap.add_argument('--near-k-prob', type=float, default=0.0,
+                    help='probability of oversampling short horizons k in {1, 2} (universal near-goal sharpness, '
+                         'no displacement-action assumption)')
     ap.add_argument('--qrl-margin', type=float, default=200.0)
     ap.add_argument('--eps-q', type=float, default=EPS_SCALE,
                     help='eps = this x median consecutive-block latent gap')
@@ -171,14 +189,28 @@ def main():
     ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
     D, A = buf.latent_dim, buf.block_dim
     names = args.heads.split(',')
-    cfg = {'ctrl_hidden': args.ctrl_hidden, 'qmet': args.qmet}
+    cfg = {
+        'ctrl_kind': args.ctrl_kind,
+        'ctrl_hidden': args.ctrl_hidden,
+        'ctrl_depth': args.ctrl_depth,
+        'ctrl_flow_steps': args.ctrl_flow_steps,
+        'ctrl_flow_temp': args.ctrl_flow_temp,
+        'qmet': args.qmet,
+    }
     base = torch.load(args.base, map_location='cpu', weights_only=False) if args.base else None
     if base is not None:
-        cfg = base['cfg']  # the copied and the warm-started heads keep their shapes
+        base_cfg = dict(base['cfg'])
+        # allow upgrading controller kind/shape when retraining only 'controller' on top of --base
+        if 'controller' in names:
+            for ck_k in ('ctrl_kind', 'ctrl_hidden', 'ctrl_depth', 'ctrl_flow_steps', 'ctrl_flow_temp'):
+                base_cfg[ck_k] = cfg[ck_k]
+        cfg = base_cfg
     heads = build_heads(D, A, names, cfg)
     if base is not None:
         for k in names:
             if k in base['state']:
+                if k == 'controller' and base['cfg'].get('ctrl_kind', 'mlp') != cfg.get('ctrl_kind', 'mlp'):
+                    continue  # fresh weights when switching controller architecture
                 heads[k].load_state_dict(base['state'][k])
     heads = {k: m.to(dev) for k, m in heads.items()}
     reg = LossRegistry()
@@ -225,6 +257,10 @@ def main():
         terms, stats = {}, {}
         if 'controller' in heads:
             k = torch.randint(0 if direct else 1, args.goal_k + 1, (args.batch,), generator=gen).to(dev)
+            if args.near_k_prob > 0.0:
+                short = torch.rand(args.batch, generator=gen).to(dev) < args.near_k_prob
+                k_short = torch.randint(1, min(3, args.goal_k + 1), (args.batch,), generator=gen).to(dev)
+                k = torch.where(short, k_short, k)
             later = buf.future(rows, k)
             g, target = buf.z[later], a
             if direct:
@@ -232,7 +268,11 @@ def main():
                     buf, cs, rows, later, a, eps, step_max, ll if args.near_goal == 'checked' else None)
                 stats['near_frac'] = near.float().mean().item()
                 stats['relabel_frac'] = relabel.float().mean().item()
-            terms['controller'] = (heads['controller'](z, g) - target).pow(2).mean()
+            ctrl_head = heads['controller']
+            if isinstance(ctrl_head, FlowActionHead):
+                terms['controller'] = ctrl_head.loss(z, g, target, gen=gen)
+            else:
+                terms['controller'] = (ctrl_head(z, g) - target).pow(2).mean()
         if 'idm' in heads:
             terms['idm'] = heads['idm'].loss(z, z1, a)
         if 'ensemble' in heads:

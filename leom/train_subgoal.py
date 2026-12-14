@@ -28,17 +28,47 @@ from leom.heads import FlowMatchingSubgoalHead, SubgoalHead
 from leom.tasks import TASKS
 
 
-def sample(buf, B, k_max, goal_max, gen=None):
+def sample(buf, B, k_max, goal_max, gen=None, cross_frac: float = 0.0,
+           cost_fn=None, cross_pool: int = 16):
     """Start rows, goals 1..goal_max blocks later (clipped to the episode),
     offsets k and their targets: the frame k blocks ahead, or the goal if
-    that is closer."""
+    that is closer.
+
+    When `cross_frac > 0` and `cost_fn` (e.g., frozen HilbertHead) is given,
+    replaces `cross_frac` of goals with cross-episode stitched goals: for each
+    real k-step transition (z -> target), picks from `cross_pool` random buffer
+    states the cross-episode goal `g` toward which (z -> target) makes the
+    largest temporal progress `cost(z, g) - cost(target, g) > 0`.
+    """
     dev = buf.device
     rows = buf.sample_rows(B, 2, 1, gen)
     K = torch.randint(1, goal_max + 1, (B,), generator=gen).to(dev)
     g_rows = buf.future(rows, K)
     k = torch.randint(1, k_max + 1, (B,), generator=gen).to(dev)
     t_rows = torch.minimum(buf.future(rows, k), g_rows)
-    return buf.z[rows], buf.z[g_rows], k, buf.z[t_rows], (g_rows - rows) // buf.frameskip
+    z, g, target = buf.z[rows], buf.z[g_rows], buf.z[t_rows]
+    offs = (g_rows - rows) // buf.frameskip
+
+    n_cross = int(round(B * cross_frac)) if (cross_frac > 0.0 and cost_fn is not None) else 0
+    if n_cross > 0:
+        with torch.no_grad():
+            zc = z[:n_cross]
+            kc = k[:n_cross]
+            tc = buf.z[buf.future(rows[:n_cross], kc)]
+            cand_rows = buf.random_rows(n_cross * cross_pool, gen)
+            gc = buf.z[cand_rows]  # (n_cross * M, D)
+            d0 = cost_fn(zc.repeat_interleave(cross_pool, 0), gc).view(n_cross, cross_pool)
+            d1 = cost_fn(tc.repeat_interleave(cross_pool, 0), gc).view(n_cross, cross_pool)
+            prog = d0 - d1
+            best_prog, best_j = prog.max(dim=1)
+            picked = gc.view(n_cross, cross_pool, -1)[torch.arange(n_cross, device=dev), best_j]
+            use = best_prog > 0.0
+            if use.any():
+                g = g.clone()
+                target = target.clone()
+                g[:n_cross] = torch.where(use[:, None], picked, g[:n_cross])
+                target[:n_cross] = torch.where(use[:, None], tc, target[:n_cross])
+    return z, g, k, target, offs
 
 
 def estimate_residual_scale(buf, k_max, goal_max, gap, n=16384, gen=None):
@@ -105,6 +135,11 @@ def main():
     ap.add_argument('--flow-temp', type=float, default=1.0, help='base noise scale at sampling time')
     ap.add_argument('--k-max', type=int, default=8, help='blocks; match the option model T_max')
     ap.add_argument('--goal-max', type=int, default=40, help='blocks; cover the eval goal offsets')
+    ap.add_argument('--cross-frac', type=float, default=0.0,
+                    help='fraction of batch relabeled with cross-episode stitched goals (needs --heads with hilbert)')
+    ap.add_argument('--cross-pool', type=int, default=16,
+                    help='candidate cross-episode goals scored per row when --cross-frac > 0')
+    ap.add_argument('--heads', help='train_heads checkpoint providing hilbert cost for --cross-frac > 0')
     ap.add_argument('--eval-every', type=int, default=5000)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
@@ -114,6 +149,15 @@ def main():
     dev = pick_device(args.device)
     buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
     val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    cross_cost = None
+    if args.cross_frac > 0.0:
+        if not args.heads:
+            raise SystemExit('--cross-frac > 0 requires --heads with a hilbert head')
+        from leom.train_heads import load_heads
+        hs, _ = load_heads(args.heads, dev)
+        if 'hilbert' not in hs:
+            raise SystemExit('--cross-frac > 0 requires a hilbert head in --heads')
+        cross_cost = hs['hilbert']
     D = buf.latent_dim
     gap = buf.consecutive_gap(0.5)  # median latent move per block: the head's straight-line step
     if args.kind == 'flow':
@@ -147,7 +191,9 @@ def main():
 
     for step in range(start, args.steps + 1):
         head.train()
-        z, g, k, target, _ = sample(buf, args.batch, args.k_max, args.goal_max, gen)
+        z, g, k, target, _ = sample(buf, args.batch, args.k_max, args.goal_max, gen,
+                                    cross_frac=args.cross_frac, cost_fn=cross_cost,
+                                    cross_pool=args.cross_pool)
         if args.kind == 'flow':
             loss = head.loss(z, g, k, target, gen=gen)
         else:

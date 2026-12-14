@@ -26,6 +26,20 @@ CUBE_CALLABLES = [
     }},
 ]
 
+CUBE_DOUBLE_CALLABLES = [
+    {'method': 'set_state', 'args': {'qpos': {'value': 'qpos'}, 'qvel': {'value': 'qvel'}}},
+    {'method': 'set_target_pos', 'args': {
+        'cube_id': {'value': 0, 'in_dataset': False},
+        'target_pos': {'value': 'goal_privileged_block_0_pos'},
+        'target_quat': {'value': 'goal_privileged_block_0_quat'},
+    }},
+    {'method': 'set_target_pos', 'args': {
+        'cube_id': {'value': 1, 'in_dataset': False},
+        'target_pos': {'value': 'goal_privileged_block_1_pos'},
+        'target_quat': {'value': 'goal_privileged_block_1_quat'},
+    }},
+]
+
 TWOROOM_CALLABLES = [
     {'method': '_set_state', 'args': {'state': {'value': 'pos_agent'}}},
     {'method': '_set_goal_state', 'args': {'goal_state': {'value': 'goal_pos_agent'}}},
@@ -70,7 +84,7 @@ TASKS = {
         'lewm': None,
         'frameskip': 5,
         'extras': ('observation', 'qpos'),
-        'callables': CUBE_CALLABLES,
+        'callables': CUBE_DOUBLE_CALLABLES,
         'displace': None,
         'probe': 'observation',  # diagnose's state probe
         'cem_iters': 10,  # LeWM's CEM: 30 on PushT, 10 elsewhere

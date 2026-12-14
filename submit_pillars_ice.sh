@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Submit one pillar experiment at a time on ICE with Slurm dependencies.
+#
+# Usage:
+#   ./submit_pillars_ice.sh exp1   # Finisher-free FlowActionHead (train + eval)
+#   ./submit_pillars_ice.sh exp2   # Re-adapt O to FlowActionHead in frozen LeWM (T=8)
+#   ./submit_pillars_ice.sh exp3   # Pillar 1: T=16 FlowOptionModel + compositional chained O
+#   ./submit_pillars_ice.sh exp4   # Pillar 2B: Residual d_H + future-goal SMDP-TD (nominal + aniso)
+#   ./submit_pillars_ice.sh exp5   # Pillar 3: Cross-episode stitched proposer (independent)
+
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p logs
+
+EXP="${1:?usage: $0 <exp1|exp2|exp3|exp4|exp5>}"
+
+sub() {
+  local name="$1"; shift
+  local extra=()
+  while [[ $# -gt 0 && "$1" == -* ]]; do
+    extra+=("$1"); shift
+  done
+  local stage="$1"
+  local jid
+  jid=$(sbatch --parsable --job-name="$name" "${extra[@]}" run_pillars.sh "$stage")
+  echo "  submitted $name ($stage) -> job $jid" >&2
+  echo "$jid"
+}
+
+case "$EXP" in
+  exp1)
+    echo "=== Exp 1: Finisher-Free Multimodal FlowActionHead ==="
+    j=$(sub p-e1-train --time=02:00:00 exp1_train_flow_pi)
+    sub p-e1-pi100 --dependency=afterok:$j --time=01:30:00 exp1_eval_pi_100 >/dev/null
+    sub p-e1-pi150 --dependency=afterok:$j --time=02:00:00 exp1_eval_pi_150 >/dev/null
+    sub p-e1-stale --dependency=afterok:$j --time=02:00:00 exp1_eval_hier_stale_150 >/dev/null
+    ;;
+  exp2)
+    echo "=== Exp 2: Pillar 2A — Re-adapt O to FlowActionHead in Frozen LeWM ==="
+    j=$(sub p-e2-opt --time=03:00:00 exp2_adapt_om_flow_pi)
+    sub p-e2-ev100 --dependency=afterok:$j --time=02:00:00 exp2_eval_100 >/dev/null
+    sub p-e2-ev150 --dependency=afterok:$j --time=02:00:00 exp2_eval_150 >/dev/null
+    ;;
+  exp3)
+    echo "=== Exp 3: Pillar 1 — T=16 FlowOptionModel + Chained O ==="
+    j1=$(sub p-e3-sg16 --time=02:00:00 exp3_subgoal_k16)
+    j2=$(sub p-e3-fom  --dependency=afterok:$j1 --time=04:00:00 exp3_train_flow_om_T16)
+    sub p-e3-ev100 --dependency=afterok:$j2 --time=02:00:00 exp3_eval_100 >/dev/null
+    sub p-e3-ev150 --dependency=afterok:$j2 --time=02:00:00 exp3_eval_150 >/dev/null
+    ;;
+  exp4)
+    echo "=== Exp 4: Pillar 2B — Residual d_H + Trajectory-Future SMDP-TD ==="
+    j1=$(sub p-e4-nom  --time=03:00:00 exp4_train_res_dH)
+    sub p-e4-evnom --dependency=afterok:$j1 --time=02:00:00 exp4_eval_res_dH_150 >/dev/null
+    j2=$(sub p-e4-ani  --dependency=afterok:$j1 --time=02:30:00 exp4_train_res_dH_aniso)
+    sub p-e4-evani --dependency=afterok:$j2 --time=02:00:00 exp4_eval_res_dH_aniso >/dev/null
+    ;;
+  exp5)
+    echo "=== Exp 5: Pillar 3 — Cross-Episode Stitched Proposer ==="
+    j=$(sub p-e5-sg --time=02:00:00 exp5_train_cross_subgoal)
+    sub p-e5-ev --dependency=afterok:$j --time=02:00:00 exp5_eval_cross_pusht >/dev/null
+    ;;
+  *)
+    echo "Unknown experiment: $EXP (expected exp1..exp5)" >&2
+    exit 1
+    ;;
+esac

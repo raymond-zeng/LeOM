@@ -9,7 +9,7 @@ registered with reaches_encoder=False.
 import torch
 
 from leom.distance import hop_qrl_step, hop_smdp_td_step
-from leom.heads import FlowMatchingSubgoalHead
+from leom.heads import FlowMatchingSubgoalHead, FlowOptionModel
 from leom.hops import Hops
 from leom.losses import option_loss
 from leom.metrics import auroc, reliability
@@ -23,12 +23,46 @@ def label_mask(hops: Hops, u_max: float | None) -> torch.Tensor:
     return hops.unc < u_max
 
 
-def option_step(om, opt, hops: Hops, idx, keep, w_tau=0.1):
+def _om_loss(om, z0, command, landing, tau, success, keep, w_tau=0.1, gen=None):
+    if isinstance(om, FlowOptionModel):
+        return om.loss(z0, command, landing, tau, success, keep, w_tau=w_tau, gen=gen)
+    pred = om(z0, command)
+    return option_loss(pred, landing, tau, success, keep, w_tau)
+
+
+def option_step(om, opt, hops: Hops, idx, keep, w_tau=0.1,
+                chain_steps: list[Hops] | None = None, chain_idx=None,
+                w_chain: float = 0.0, gen=None):
+    """Single-hop + optional compositional multi-hop supervision for O(z, c).
+
+    When `chain_steps` (aligned list of K constituent `Hops`) and `w_chain > 0`
+    are given, rolls `om` forward on its own detached predicted landings
+    `z_hat_k` and supervises hop `k` from `z_hat_k`, training `O` to stay
+    accurate under multi-hop composition.
+    """
     h = hops.index(idx)
-    pred = om(h.z0, h.command)
-    loss, terms = option_loss(pred, h.landing, h.tau, h.success, keep[idx], w_tau)
+    loss, terms = _om_loss(om, h.z0, h.command, h.landing, h.tau, h.success, keep[idx], w_tau, gen=gen)
+    if chain_steps and chain_idx is not None and w_chain > 0.0 and len(chain_steps) >= 2:
+        c0 = chain_steps[0].index(chain_idx)
+        with torch.no_grad():
+            z_hat = om(c0.z0, c0.command)['landing'].detach()
+        chain_loss = z_hat.new_zeros(())
+        n_terms = 0
+        all_keep = torch.ones(len(chain_idx), dtype=torch.bool, device=z_hat.device)
+        for k in range(1, len(chain_steps)):
+            ck = chain_steps[k].index(chain_idx)
+            lk, _ = _om_loss(om, z_hat, ck.command, ck.landing, ck.tau, ck.success, all_keep, w_tau, gen=gen)
+            chain_loss = chain_loss + lk
+            n_terms += 1
+            if k + 1 < len(chain_steps):
+                with torch.no_grad():
+                    z_hat = om(z_hat, ck.command)['landing'].detach()
+        chain_loss = chain_loss / max(1, n_terms)
+        loss = loss + w_chain * chain_loss
+        terms['chain'] = chain_loss
     opt.zero_grad(set_to_none=True)
     loss.backward()
+    torch.nn.utils.clip_grad_norm_(om.parameters(), 1.0)
     opt.step()
     return {f'om_{k}': v.item() for k, v in terms.items()}
 
@@ -59,7 +93,7 @@ def dH_smdp_step(head, target_head, opt, hops: Hops, idx, buffer, eps: float,
                  gen=None, chained: Hops | None = None, chained_idx=None,
                  keep: torch.Tensor | None = None, expectile: float = 0.8,
                  gamma: float = 0.99, tau_ema: float = 0.005,
-                 p_land: float = 0.25, p_cmd: float = 0.25):
+                 p_land: float = 0.20, p_cmd: float = 0.15, p_future: float = 0.25):
     """SMDP expectile-TD update for directed controller-time d_H with target EMA."""
     if keep is not None:
         valid = idx[keep[idx]]
@@ -71,7 +105,7 @@ def dH_smdp_step(head, target_head, opt, hops: Hops, idx, buffer, eps: float,
     loss, stats = hop_smdp_td_step(
         head, target_head, hops.index(idx), buffer, eps, gen,
         chained=c_sub, expectile=expectile, gamma=gamma,
-        p_land=p_land, p_cmd=p_cmd,
+        p_land=p_land, p_cmd=p_cmd, p_future=p_future,
     )
     opt.zero_grad(set_to_none=True)
     loss.backward()

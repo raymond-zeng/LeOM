@@ -403,6 +403,10 @@ def main():
                          'hops it takes over, which confounds any comparison of option models')
     ap.add_argument('--controller', default='head', choices=('head', 'cem', 'head+cem'),
                     help='low-level controller class pi: BC head, short-horizon CEM, or head-initialized CEM')
+    ap.add_argument('--pi-samples', type=int, default=1,
+                    help='FlowActionHead best-of-M 1-step world-model selection (1: single sample, >1: model-selected)')
+    ap.add_argument('--pi-select-radius', type=float, default=0.0,
+                    help='if > 0, apply --pi-samples selection only when ||command - z|| < radius (0: always)')
     ap.add_argument('--cem-horizon', type=int, default=5)
     ap.add_argument('--cem-samples', type=int, default=300)
     ap.add_argument('--cem-iters', type=int, help="default: the task's (LeWM: 30 on PushT, 10 elsewhere)")
@@ -461,7 +465,11 @@ def main():
         raise SystemExit(f'--cost {args.cost} needs its head: pass --heads (qrl, hilbert) or --option (dH)')
     eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
     if args.controller == 'head':
-        pi = HeadController(heads['controller']) if 'controller' in heads else None
+        pi = (HeadController(heads['controller'],
+                             lowlevel=ll if args.pi_samples > 1 else None,
+                             n_samples=args.pi_samples,
+                             select_radius=args.pi_select_radius)
+              if 'controller' in heads else None)
     else:
         pi = make_controller(
             args.controller, ll, heads.get('controller'),

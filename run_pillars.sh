@@ -1,0 +1,216 @@
+#!/bin/bash
+#SBATCH --job-name=leom-pillars
+#SBATCH --partition=coc-gpu,ice-gpu
+#SBATCH --qos=coc-ice
+#SBATCH --gres=gpu:1
+#SBATCH --exclude=atl1-1-01-005-17-0,atl1-1-01-005-19-0,atl1-1-02-009-31-0,atl1-1-02-009-32-0,atl1-1-02-009-33-0,atl1-1-02-010-31-0,atl1-1-02-010-32-0,atl1-1-02-010-33-0,atl1-1-02-010-34-0,atl1-1-02-010-35-0,atl1-1-02-010-36-0,atl1-1-02-011-31-0,atl1-1-02-011-32-0,atl1-2-03-021-36-0
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --output=logs/%x-%j.log
+
+# ICE one-at-a-time stage runner for the Three Pillars + Finisher-Free FlowActionHead.
+# Use submit_pillars_ice.sh to launch one experiment at a time with Slurm dependencies.
+
+set -euo pipefail
+cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
+mkdir -p logs runs/pusht runs/tworoom runs/cube
+
+export MUJOCO_GL=egl
+export SDL_VIDEODRIVER=dummy
+export PYTHONUNBUFFERED=1
+
+if command -v module >/dev/null 2>&1; then
+  module load cuda/12.9.1 2>/dev/null || module load cuda/13.0.1 2>/dev/null || true
+fi
+[ -f .venv/bin/activate ] && source .venv/bin/activate
+
+STAGE="${1:?usage: $0 <stage>}"
+SEED="${SEED:-0}"
+
+export LEOM_RESULTS="${LEOM_RESULTS:-results/pillars}"
+mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/tworoom" "$LEOM_RESULTS/cube"
+
+echo "=========================================="
+echo "LeOM Pillars Runner (STAGE=$STAGE, SEED=$SEED)"
+echo "Job ID: ${SLURM_JOB_ID:-local} | Node: $(hostname) | Date: $(date)"
+command -v nvidia-smi >/dev/null 2>&1 && echo "GPU: $(nvidia-smi --query-gpu=gpu_name --format=csv,noheader)"
+echo "=========================================="
+
+PUSHT_CKPT="${PUSHT_CKPT:-quentinll/lewm-pusht}"
+PUSHT_LAT="latents/pusht.pt"
+PUSHT_HEADS="runs/pusht/heads_s${SEED}.pt"
+PUSHT_SUB_FM="runs/pusht/subgoal_fm_s${SEED}.pt"
+PUSHT_OPT_QRL="runs/pusht/option_fm_s${SEED}.pt"
+
+FLOW_HEADS="runs/pusht/heads_flow_pi_s${SEED}.pt"
+OPT_FLOW_PI_T8="runs/pusht/option_flow_pi_T8_s${SEED}.pt"
+SUB_K16="runs/pusht/subgoal_fm_k16_s${SEED}.pt"
+OPT_FLOW_OM_T16="runs/pusht/option_flow_om_T16_s${SEED}.pt"
+OPT_RES_DH="runs/pusht/option_res_dH_s${SEED}.pt"
+OPT_RES_DH_ANISO="runs/pusht/option_res_dH_aniso_x0p2_s${SEED}.pt"
+SUB_CROSS="runs/pusht/subgoal_fm_cross_s${SEED}.pt"
+
+case "$STAGE" in
+
+# ===========================================================================
+# Exp 1: Finisher-Free Multimodal FlowActionHead (isolated pi upgrade)
+# ===========================================================================
+exp1_train_flow_pi)
+  python -m leom.train_heads --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --base "$PUSHT_HEADS" --heads controller \
+    --ctrl-kind flow --ctrl-hidden 1024 --ctrl-depth 3 --ctrl-flow-steps 8 \
+    --near-k-prob 0.25 --goal-k 16 --steps 50000 --seed "$SEED" \
+    --out "$FLOW_HEADS"
+  ;;
+
+exp1_eval_pi_100|exp1_eval_pi_150)
+  OFF="${STAGE#exp1_eval_pi_}"
+  BUD=$((2 * OFF))
+  for M in 1 8; do
+    python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+      --heads "$FLOW_HEADS" --method pi --pi-samples "$M" \
+      --goal-offset "$OFF" --budget "$BUD" --num-eval 1000 --seed "$SEED" --eval-split val \
+      --tag "exp1_flow_pi_m${M}_off${OFF}_s${SEED}"
+  done
+  ;;
+
+exp1_eval_hier_stale_150)
+  # Zero-retraining drop-in test: FlowActionHead under existing option_fm_s0 (no finisher)
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$FLOW_HEADS" --method hier --option "$PUSHT_OPT_QRL" --cost hilbert \
+    --w-dist 4 --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-snap --pi-samples 8 --pi-select-radius 12.0 \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "exp1_hier_stale_om_flow_pi_m8_r12_off150_s${SEED}"
+  ;;
+
+# ===========================================================================
+# Exp 2: Pillar 2A — Re-adapt O to FlowActionHead purely in frozen LeWM (T=8)
+# ===========================================================================
+exp2_adapt_om_flow_pi)
+  python -m leom.train_option --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$FLOW_HEADS" --subgoal "$PUSHT_SUB_FM" \
+    --T-max 8 --rounds 10 --steps-per-round 4000 --plan-cost hilbert \
+    --seed "$SEED" --out "$OPT_FLOW_PI_T8"
+  ;;
+
+exp2_eval_100|exp2_eval_150)
+  OFF="${STAGE#exp2_eval_}"
+  BUD=$((2 * OFF))
+  BASE=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$FLOW_HEADS"
+    --method hier --option "$OPT_FLOW_PI_T8" --cost hilbert --w-dist 4
+    --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset "$OFF" --budget "$BUD" --num-eval 1000 --seed "$SEED" --eval-split val
+  )
+  # Pure FlowActionHead (M=1, no finisher)
+  python -m leom.evaluate "${BASE[@]}" --pi-samples 1 \
+    --tag "exp2_adapt_om_flow_pi_m1_off${OFF}_s${SEED}"
+  # With goal-snap + world-model-native best-of-8 near goal (still no HomingFinisher!)
+  python -m leom.evaluate "${BASE[@]}" --goal-snap --pi-samples 8 --pi-select-radius 12.0 \
+    --tag "exp2_adapt_om_flow_pi_m8_r12_gsnap_off${OFF}_s${SEED}"
+  ;;
+
+# ===========================================================================
+# Exp 3: Pillar 1 — Long Options (T_max=16) + FlowOptionModel + Chained O
+# ===========================================================================
+exp3_subgoal_k16)
+  python -m leom.train_subgoal --task pusht --latents "$PUSHT_LAT" --kind flow \
+    --k-max 16 --goal-max 48 --steps 40000 --seed "$SEED" --out "$SUB_K16"
+  ;;
+
+exp3_train_flow_om_T16)
+  # Uses FLOW_HEADS if present, else falls back to standard PUSHT_HEADS
+  H_IN="$FLOW_HEADS"
+  [ -f "$H_IN" ] || H_IN="$PUSHT_HEADS"
+  python -m leom.train_option --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$H_IN" --subgoal "$SUB_K16" \
+    --om-kind flow --om-flow-steps 6 --om-chain-weight 0.5 \
+    --T-max 16 --chained-hops 30000 --chain-len 2 \
+    --plan-cost hilbert --rounds 10 --steps-per-round 4000 \
+    --seed "$SEED" --out "$OPT_FLOW_OM_T16"
+  ;;
+
+exp3_eval_100|exp3_eval_150)
+  OFF="${STAGE#exp3_eval_}"
+  BUD=$((2 * OFF))
+  H_IN="$FLOW_HEADS"
+  [ -f "$H_IN" ] || H_IN="$PUSHT_HEADS"
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$H_IN" --method hier --option "$OPT_FLOW_OM_T16" --cost hilbert \
+    --w-dist 4 --search learned --subgoal "$SUB_K16" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-offset "$OFF" --budget "$BUD" --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "exp3_flow_om_T16_chain_off${OFF}_s${SEED}"
+  ;;
+
+# ===========================================================================
+# Exp 4: Pillar 2B — Residual d_H + Trajectory-Future SMDP-TD (nominal + shift)
+# ===========================================================================
+exp4_train_res_dH)
+  python -m leom.train_option --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$PUSHT_HEADS" --subgoal "$PUSHT_SUB_FM" \
+    --T-max 8 --chained-hops 30000 --chain-len 2 \
+    --dH-kind residual --dH-loss smdp_td --dH-p-future 0.25 \
+    --plan-cost dH_linear --rounds 10 --steps-per-round 4000 \
+    --seed "$SEED" --out "$OPT_RES_DH"
+  ;;
+
+exp4_eval_res_dH_150)
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$PUSHT_HEADS" --method hier --option "$OPT_RES_DH" --cost dH_linear \
+    --w-dist 4 --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "exp4_res_dH_smdp_nom_off150_s${SEED}"
+  ;;
+
+exp4_train_res_dH_aniso)
+  python -m leom.train_option --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$PUSHT_HEADS" --subgoal "$PUSHT_SUB_FM" --init "$OPT_RES_DH" \
+    --controller weak --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1 \
+    --T-max 8 --chained-hops 30000 --chain-len 2 \
+    --dH-kind residual --dH-loss smdp_td --dH-p-future 0.25 \
+    --plan-cost dH_linear --rounds 6 --steps-per-round 4000 \
+    --seed "$SEED" --out "$OPT_RES_DH_ANISO"
+  ;;
+
+exp4_eval_res_dH_aniso)
+  # Clean unconfounded eval (no fallback) under anisotropic controller shift
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$PUSHT_HEADS" --method hier --option "$OPT_RES_DH_ANISO" --cost dH_linear \
+    --controller head --weak-aniso-dim 0 --weak-aniso-scale 0.2 --weak-aniso-sign -1 \
+    --w-dist 4 --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-offset 100 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "exp4_res_dH_smdp_aniso_nofb_off100_s${SEED}"
+  ;;
+
+# ===========================================================================
+# Exp 5: Pillar 3 — Cross-Episode Stitched Proposer (independent, uses heads_s0)
+# ===========================================================================
+exp5_train_cross_subgoal)
+  python -m leom.train_subgoal --task pusht --latents "$PUSHT_LAT" --kind flow \
+    --k-max 8 --goal-max 40 --cross-frac 0.25 --cross-pool 16 \
+    --heads "$PUSHT_HEADS" --steps 40000 --seed "$SEED" --out "$SUB_CROSS"
+  ;;
+
+exp5_eval_cross_pusht)
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$PUSHT_HEADS" --method hier --option "$PUSHT_OPT_QRL" --cost hilbert \
+    --w-dist 4 --search learned --subgoal "$SUB_CROSS" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 --cross-episode \
+    --budget 300 --num-eval 500 --seed "$SEED" --eval-split val \
+    --tag "exp5_cross_pusht_stitched_prop_s${SEED}"
+  ;;
+
+*)
+  echo "Unknown stage: $STAGE" >&2
+  exit 1
+  ;;
+esac

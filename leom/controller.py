@@ -11,7 +11,7 @@ valid.
 
 import torch
 
-from leom.heads import GoalActionHead
+from leom.heads import FlowActionHead, GoalActionHead
 from leom.lowlevel import LowLevel, Window
 
 
@@ -21,11 +21,61 @@ class Controller:
 
 
 class HeadController(Controller):
-    def __init__(self, head: GoalActionHead):
-        self.head = head
+    """Wraps a `GoalActionHead` or `FlowActionHead`.
 
+    For `FlowActionHead`, optional `n_samples > 1` with `lowlevel` draws `M`
+    candidate action blocks from the learned flow distribution and picks the
+    one whose 1-step predicted latent `lowlevel.next(w, a)` lands closest to
+    `command` (optionally gated to `||command - z|| < select_radius`). This
+    provides a general, world-model-native precision finisher with zero
+    displacement-action or odometry assumptions.
+    """
+
+    def __init__(self, head: GoalActionHead | FlowActionHead,
+                 lowlevel: LowLevel | None = None,
+                 n_samples: int = 1, select_radius: float = 0.0,
+                 flow_steps: int | None = None, flow_temp: float | None = None):
+        self.head = head
+        self.ll = lowlevel
+        self.n_samples = max(1, int(n_samples))
+        self.select_radius = float(select_radius)
+        self.flow_steps = flow_steps
+        self.flow_temp = flow_temp
+
+    @torch.no_grad()
     def __call__(self, window, command):
-        return self.head(window.last, command)
+        z = window.last
+        if not isinstance(self.head, FlowActionHead):
+            return self.head(z, command)
+        if self.n_samples <= 1 or self.ll is None:
+            return self.head.sample(z, command, steps=self.flow_steps, temp=self.flow_temp)
+        B = len(z)
+        M = self.n_samples
+        if self.select_radius > 0.0:
+            near = (command - z).norm(dim=-1) < self.select_radius
+            if not near.any():
+                return self.head.sample(z, command, steps=self.flow_steps, temp=self.flow_temp)
+            out = self.head.sample(z, command, steps=self.flow_steps, temp=self.flow_temp)
+            idx = near.nonzero().squeeze(-1)
+            w_sub = window.select(idx)
+            z_sub, c_sub = z[idx], command[idx]
+            a_cand = self.head.sample(
+                z_sub.repeat_interleave(M, 0), c_sub.repeat_interleave(M, 0),
+                steps=self.flow_steps, temp=self.flow_temp,
+            )
+            z_next = self.ll.next(w_sub.repeat(M), a_cand)
+            d = (z_next - c_sub.repeat_interleave(M, 0)).norm(dim=-1).view(len(idx), M)
+            best = d.argmin(dim=1)
+            out[idx] = a_cand.view(len(idx), M, -1)[torch.arange(len(idx), device=z.device), best]
+            return out
+        a_cand = self.head.sample(
+            z.repeat_interleave(M, 0), command.repeat_interleave(M, 0),
+            steps=self.flow_steps, temp=self.flow_temp,
+        )
+        z_next = self.ll.next(window.repeat(M), a_cand)
+        d = (z_next - command.repeat_interleave(M, 0)).norm(dim=-1).view(B, M)
+        best = d.argmin(dim=1)
+        return a_cand.view(B, M, -1)[torch.arange(B, device=z.device), best]
 
 
 class ModelCEMController(Controller):
@@ -187,7 +237,8 @@ class HomingFinisher:
 
 def make_controller(kind: str, lowlevel: LowLevel, head=None, **kw) -> Controller:
     if kind == 'head':
-        return HeadController(head)
+        head_kw = {k: kw[k] for k in ('n_samples', 'select_radius', 'flow_steps', 'flow_temp') if k in kw}
+        return HeadController(head, lowlevel=lowlevel if head_kw.get('n_samples', 1) > 1 else None, **head_kw)
     if kind == 'cem':
         return ModelCEMController(lowlevel, **kw)
     if kind == 'head+cem':
