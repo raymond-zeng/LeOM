@@ -782,10 +782,24 @@ class OptionEnsemble(nn.Module):
             'unc_tau': taus.std(0, unbiased=False),
         }
 
-    def forward(self, z: torch.Tensor, c: torch.Tensor) -> dict[str, torch.Tensor]:
-        out = self._raw_forward(z, c)
+    def _calibrated(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         out['p_logit'] = out['p_logit'] * self.logit_scale + self.logit_bias - self.unc_alpha * out['unc']
         return out
+
+    def forward(self, z: torch.Tensor, c: torch.Tensor, chunk: int = 16384) -> dict[str, torch.Tensor]:
+        N = len(z)
+        if N > chunk and not (z.requires_grad or c.requires_grad):
+            first = self._calibrated(self._raw_forward(z[:chunk], c[:chunk]))
+            out = {k: v.new_empty((N, *v.shape[1:])) for k, v in first.items()}
+            for k, v in first.items():
+                out[k][:chunk] = v
+            del first
+            for i in range(chunk, N, chunk):
+                sub = self._calibrated(self._raw_forward(z[i:i + chunk], c[i:i + chunk]))
+                for k, v in sub.items():
+                    out[k][i:i + chunk] = v
+            return out
+        return self._calibrated(self._raw_forward(z, c))
 
     def fit_calibration(self, z: torch.Tensor, c: torch.Tensor, y: torch.Tensor,
                         batch: int = 4096, steps: int = 300, lr: float = 0.05) -> dict[str, float]:

@@ -234,3 +234,17 @@ def test_hier_agent_real_calibration_reports_auroc_and_unc():
     assert cal['real_fail_auroc'] > 0.95
     assert cal['real_unc_fail'] > cal['real_unc_ok']
     assert cal['real_unc_auroc'] > 0.95
+
+
+def test_option_ensemble_chunked_forward_matches_unchunked():
+    torch.manual_seed(0)
+    ens = OptionEnsemble([OptionModel(4, hidden=32, n_modes=2) for _ in range(3)]).eval()
+    ens.logit_scale.fill_(0.6)
+    ens.logit_bias.fill_(-0.3)
+    ens.unc_alpha.fill_(0.4)
+    z = torch.randn(25, 4)
+    c = torch.randn(25, 4)
+    full = ens(z, c, chunk=100)
+    chunked = ens(z, c, chunk=7)
+    for k in full:
+        assert torch.allclose(full[k], chunked[k], atol=1e-6), f'mismatch on {k}'
