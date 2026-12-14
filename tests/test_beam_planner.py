@@ -35,6 +35,7 @@ class _BadOODProposer:
 
 
 def test_beam_search_stitches_detour_with_local_bank():
+    torch.manual_seed(0)
     om = _DetourOM()
     cost = lambda a, b: (a - b).norm(dim=-1)
     # Dense grid bank covering both the detour waypoints and irrelevant states
