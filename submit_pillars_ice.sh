@@ -41,6 +41,11 @@ case "$EXP" in
     sub p-e2-ev100 --dependency=afterok:$j --time=02:00:00 exp2_eval_100 >/dev/null
     sub p-e2-ev150 --dependency=afterok:$j --time=02:00:00 exp2_eval_150 >/dev/null
     ;;
+  exp2b)
+    echo "=== Exp 2b: Finisher Ablation (goal_snap M=1 + trace vs + HomingFinisher) ==="
+    sub p-e2b-m1   --time=01:30:00 exp2b_gsnap_m1_150 >/dev/null
+    sub p-e2b-odom --time=01:30:00 exp2b_gsnap_m1_odom_150 >/dev/null
+    ;;
   exp3)
     echo "=== Exp 3: Pillar 1 — T=16 FlowOptionModel + Chained O ==="
     j1=$(sub p-e3-sg16 --time=02:00:00 exp3_subgoal_k16)

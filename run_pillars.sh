@@ -116,6 +116,28 @@ exp2_eval_100|exp2_eval_150)
     --tag "exp2_adapt_om_flow_pi_m8_r12_gsnap_off${OFF}_s${SEED}"
   ;;
 
+exp2b_gsnap_m1_150)
+  # Isolates --goal-snap with pure M=1 FlowActionHead (0 extra predictor FLOPs) + trace
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$FLOW_HEADS" --method hier --option "$OPT_FLOW_PI_T8" --cost hilbert \
+    --w-dist 4 --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-snap --pi-samples 1 --trace \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "exp2b_adapt_om_flow_pi_m1_gsnap_off150_s${SEED}"
+  ;;
+
+exp2b_gsnap_m1_odom_150)
+  # Checks whether HomingFinisher still adds anything on top of FlowActionHead + goal_snap
+  python -m leom.evaluate --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" \
+    --heads "$FLOW_HEADS" --method hier --option "$OPT_FLOW_PI_T8" --cost hilbert \
+    --w-dist 4 --search learned --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0 \
+    --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+    --goal-snap --pi-samples 1 --odom "runs/pusht/odom_s${SEED}.pt" --finish-check model \
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val \
+    --tag "exp2b_adapt_om_flow_pi_m1_gsnap_odom_off150_s${SEED}"
+  ;;
+
 # ===========================================================================
 # Exp 3: Pillar 1 — Long Options (T_max=16) + FlowOptionModel + Chained O
 # ===========================================================================
