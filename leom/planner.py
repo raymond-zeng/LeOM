@@ -38,6 +38,8 @@ class PlannerConfig:
     w_tau: float = 1.0
     w_dist: float = 4.0
     w_fail: float = 5.0
+    w_unc: float = 0.0  # epistemic uncertainty penalty on OptionEnsemble out['unc'] (0: off)
+    p_lcb: float = 0.0  # lower confidence bound multiplier on out['unc_p'] (0: off)
     score: str = 'landing'  # 'landing' | 'commanded' | 'commanded_wfail' | 'progress'
     p_min: float = 0.0  # reachability constraint for progress score (0: unconstrained)
     min_hop_dist: float = 0.0  # reject/penalize candidate subgoals with ||c - z|| < min_hop_dist
@@ -60,6 +62,7 @@ class PlannerConfig:
     verify_topq: int = 2  # 'beam' verify: score each verified root by mean of its best `verify_topq` continuations
     replan_hyst: float = 0.0  # MPC hysteresis: keep shifted previous plan if within this margin of fresh plan
     local_bank_k: int = 128  # 'beam': local reachable bank pool per frontier state when mix_bank > 0
+    bank_filter: str = 'l2'  # 'l2' (default L2+cost pool) | 'reach' (cost-reachability filter then progress)
     flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
     flow_temp: float = 0.0  # override FlowMatchingSubgoalHead sampling temp (0: model default)
     guide_scale: float = 0.0  # option-guided flow sampling step scale (0: off)
@@ -146,23 +149,62 @@ class CommandPlanner:
             zz = zk[:, None].expand(N, L, -1).reshape(N * L, -1)
             cc = cand.reshape(N * L, -1)
             ge = gg[:, None].expand(N, L, -1).reshape(N * L, -1)
-            sc = (self.support_cost(zz, cc) + self.support_cost(cc, ge)).view(N, L)
-            pool = min(L, max(1, max(L // 2, n_pick * 2)))
-            top = sc.topk(pool, dim=-1, largest=False).indices
-            cand = cand.gather(1, top[..., None].expand(-1, -1, cand.size(-1)))
+            if c.bank_filter == 'reach':
+                dz = self.support_cost(zz, cc).view(N, L)
+                dg = self.support_cost(cc, ge).view(N, L)
+                n_reach = min(L, max(n_pick * 2, L // 3))
+                reach_idx = dz.topk(n_reach, dim=-1, largest=False).indices
+                cand = cand.gather(1, reach_idx[..., None].expand(-1, -1, cand.size(-1)))
+                sc = 0.5 * dz.gather(1, reach_idx) + dg.gather(1, reach_idx)
+                if n_pick <= cand.size(1):
+                    top = sc.topk(n_pick, dim=-1, largest=False).indices
+                    return cand.gather(1, top[..., None].expand(-1, -1, cand.size(-1)))
+            else:
+                sc = (self.support_cost(zz, cc) + self.support_cost(cc, ge)).view(N, L)
+                pool = min(L, max(1, max(L // 2, n_pick * 2)))
+                top = sc.topk(pool, dim=-1, largest=False).indices
+                cand = cand.gather(1, top[..., None].expand(-1, -1, cand.size(-1)))
         pick = torch.randint(cand.size(1), (N, n_pick), device=zk.device)
         return cand.gather(1, pick[..., None].expand(-1, -1, cand.size(-1)))
+
+    def _eff_p(self, out):
+        p = torch.sigmoid(out['p_logit'])
+        if self.cfg.p_lcb > 0.0 and 'unc_p' in out:
+            p = p - self.cfg.p_lcb * out['unc_p']
+        return p.clamp(1e-6, 1.0)
+
+    def _unc_pen(self, out):
+        if self.cfg.w_unc > 0.0 and 'unc' in out:
+            return self.cfg.w_unc * out['unc']
+        return 0.0
+
+    def _guide_energy(self, cz, cc, cg, diff_cost: bool):
+        c = self.cfg
+        out = self.om(cz, cc)
+        self.om_rows += len(cz)
+        p = self._eff_p(out)
+        if c.score == 'progress':
+            e = c.w_tau * out['tau'] + self._unc_pen(out)
+            if diff_cost:
+                e = e + c.w_dist * (p * self.cost(out['landing'], cg) + (1.0 - p) * self.cost(cz, cg))
+            if c.p_min > 0.0:
+                e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
+            return e
+        e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4)) + self._unc_pen(out)
+        if diff_cost:
+            e = e + c.w_dist * self.cost(out['landing'], cg)
+        return e
 
     def _step_score(self, z_start, ck, out, gg, run):
         """One-hop running score accumulation + terminal total cost, shared across planners."""
         c = self.cfg
-        p = torch.sigmoid(out['p_logit'])
+        p = self._eff_p(out)
         if c.min_hop_dist > 0.0:
             dist_hop = torch.linalg.norm(ck - z_start, dim=-1)
             dist_goal = torch.linalg.norm(gg - z_start, dim=-1)
             too_short = (dist_hop < c.min_hop_dist) & (dist_goal >= c.min_hop_dist)
             run = run + torch.where(too_short, 1e4, 0.0)
-        run = run + c.w_tau * out['tau']
+        run = run + c.w_tau * out['tau'] + self._unc_pen(out)
         if c.score == 'landing':
             run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
             zk = out['landing']
@@ -300,22 +342,7 @@ class CommandPlanner:
         diff_cost = not hasattr(self.cost, 'graph')
 
         def _guide_energy(cz, cc, cg):
-            out = self.om(cz, cc)
-            self.om_rows += len(cz)
-            p = torch.sigmoid(out['p_logit'])
-            if c.score == 'progress':
-                e = c.w_tau * out['tau']
-                if diff_cost:
-                    v_curr = self.cost(cz, cg)
-                    v_land = self.cost(out['landing'], cg)
-                    e = e + c.w_dist * (p * v_land + (1.0 - p) * v_curr)
-                if c.p_min > 0.0:
-                    e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
-                return e
-            e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4))
-            if diff_cost:
-                e = e + c.w_dist * self.cost(out['landing'], cg)
-            return e
+            return self._guide_energy(cz, cc, cg, diff_cost)
 
         def _sample_hop(rows_mask, cur_z, cur_g):
             out = cur_z.new_empty(int(rows_mask.sum()), D)
@@ -475,20 +502,7 @@ class CommandPlanner:
             diff_cost = not hasattr(self.cost, 'graph')
 
             def _guide_energy(cz, cc, cg):
-                out = self.om(cz, cc)
-                self.om_rows += len(cz)
-                p = torch.sigmoid(out['p_logit'])
-                if c.score == 'progress':
-                    e = c.w_tau * out['tau']
-                    if diff_cost:
-                        e = e + c.w_dist * (p * self.cost(out['landing'], cg) + (1.0 - p) * self.cost(cz, cg))
-                    if c.p_min > 0.0:
-                        e = e + c.w_fail * (c.p_min - p).clamp(min=0.0)
-                    return e
-                e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4))
-                if diff_cost:
-                    e = e + c.w_dist * self.cost(out['landing'], cg)
-                return e
+                return self._guide_energy(cz, cc, cg, diff_cost)
 
             if isinstance(self.proposer, FlowMatchingSubgoalHead):
                 if use_guidance:
@@ -1004,7 +1018,7 @@ class CommandPlanner:
         if (c.p_direct > 0.0 or c.goal_snap) and not c.score.startswith('commanded'):
             out = self.om(z, g)
             self.om_rows += B
-            p = torch.sigmoid(out['p_logit'])
+            p = self._eff_p(out)
             direct = p >= c.p_direct if c.p_direct > 0.0 else torch.zeros(B, dtype=torch.bool, device=z.device)
             if c.goal_snap:
                 direct = direct | ((z - g).norm(dim=-1) < c.eps)
@@ -1244,21 +1258,39 @@ class HierAgent:
         return out
 
     def real_calibration(self) -> dict:
-        """Predicted vs real success and duration of executed hops."""
-        from leom.metrics import reliability
+        """Predicted vs real success, duration, and epistemic uncertainty of executed hops."""
+        from leom.metrics import auroc, reliability
 
         h = self.real_hops()
         if h is None:
             return {}
         pred = torch.cat(self.hop_preds)
         ok = h.success.bool()
-        return {
+        p = pred[:, 0].contiguous()
+        row = {
             'real_hops': len(h),
             'real_hop_success': ok.float().mean().item(),
-            'real_ece': reliability(pred[:, 0], ok)[0],
+            'real_ece': reliability(p, ok)[0],
             'real_tau_mae': (pred[ok, 1] - h.tau[ok]).abs().mean().item() if ok.any() else float('nan'),
             'steps_per_hop': h.tau.mean().item(),
+            'real_p_ok': p[ok].mean().item() if ok.any() else float('nan'),
+            'real_p_fail': p[~ok].mean().item() if (~ok).any() else float('nan'),
+            'real_fail_auroc': auroc(1.0 - p, ~ok),
         }
+        params = list(self.om.parameters()) if hasattr(self.om, 'parameters') else []
+        dev = params[0].device if params else h.z0.device
+        uncs = []
+        with torch.no_grad():
+            for i in range(0, len(h), 4096):
+                out = self.om(h.z0[i:i + 4096].to(dev), h.command[i:i + 4096].to(dev))
+                if 'unc' in out:
+                    uncs.append(out['unc'].cpu())
+        if uncs:
+            unc = torch.cat(uncs)
+            row['real_unc_ok'] = unc[ok].mean().item() if ok.any() else float('nan')
+            row['real_unc_fail'] = unc[~ok].mean().item() if (~ok).any() else float('nan')
+            row['real_unc_auroc'] = auroc(unc, ~ok)
+        return row
 
 
 class FlatAgent:

@@ -116,3 +116,16 @@ def ranking_agreement(pred_cost: torch.Tensor, true_cost: torch.Tensor) -> float
     """Plan-to-real ranking agreement (DA-LeWM): Spearman between the latent
     cost and the true cost over random plans from one start."""
     return spearman(pred_cost.flatten(), true_cost.flatten())
+
+
+def auroc(score: torch.Tensor, pos: torch.Tensor) -> float:
+    """Exact tie-aware ROC AUC for continuous `score` predicting binary `pos`."""
+    from scipy.stats import rankdata
+
+    pos_np = pos.detach().bool().cpu().numpy()
+    n1 = int(pos_np.sum())
+    n0 = int(len(pos_np) - n1)
+    if n1 == 0 or n0 == 0:
+        return float('nan')
+    ranks = rankdata(score.detach().float().cpu().numpy())
+    return float((ranks[pos_np].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0))

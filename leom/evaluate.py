@@ -308,7 +308,7 @@ def main():
     ap.add_argument('--frac', type=float, default=1.0,
                     help='data fraction the models were trained on; bank and NGC graph use the same episodes')
     ap.add_argument('--heads', help='train_heads checkpoint (pi, d_psi, hilbert)')
-    ap.add_argument('--option', help='train_option checkpoint (option model, d_H)')
+    ap.add_argument('--option', help='train_option checkpoint (or comma-separated ensemble)')
     ap.add_argument('--num-eval', type=int, default=50)
     ap.add_argument('--goal-offset', type=int, default=25, help='env steps')
     ap.add_argument('--budget', type=int, default=50, help='env steps')
@@ -352,6 +352,8 @@ def main():
                     help='search=beam: MPC hysteresis margin to keep shifted previous plan')
     ap.add_argument('--local-bank-k', type=int, default=PlannerConfig.local_bank_k,
                     help='search=beam: local reachable bank neighborhood size when mix-bank > 0')
+    ap.add_argument('--bank-filter', default=PlannerConfig.bank_filter, choices=('l2', 'reach'),
+                    help='bank support filtering: l2 (default) or reach (cost-reachability filter then progress)')
     ap.add_argument('--subgoal', help='train_subgoal checkpoint, for --search learned')
     ap.add_argument('--snap', type=int, default=PlannerConfig.snap,
                     help='learned: snap proposals to one of their n nearest bank latents (0: raw, no bank)')
@@ -378,6 +380,10 @@ def main():
     ap.add_argument('--w-tau', type=float, default=PlannerConfig.w_tau)
     ap.add_argument('--w-dist', type=float, default=PlannerConfig.w_dist)
     ap.add_argument('--w-fail', type=float, default=PlannerConfig.w_fail)
+    ap.add_argument('--w-unc', type=float, default=PlannerConfig.w_unc,
+                    help='epistemic uncertainty penalty on OptionEnsemble out[unc] (0: off)')
+    ap.add_argument('--p-lcb', type=float, default=PlannerConfig.p_lcb,
+                    help='lower confidence bound multiplier on OptionEnsemble out[unc_p] (0: off)')
     ap.add_argument('--commit', action='store_true',
                     help="execute the plan's hops in order; replan only on timeout, uncertainty or the plan's end")
     ap.add_argument('--samples', type=int, default=256)
@@ -488,7 +494,8 @@ def main():
         eval_ds, eval_eps, eval_starts_arg, eval_offset = dataset, episodes, starts, args.goal_offset
     if args.method == 'hier':
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
-                            w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail, commit=args.commit,
+                            w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail,
+                            w_unc=args.w_unc, p_lcb=args.p_lcb, commit=args.commit,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             mix_bank=args.mix_bank, beam_width=args.beam_width, beam_branch=args.beam_branch,
                             beam_root=args.beam_root, beam_div=args.beam_div,
@@ -497,7 +504,8 @@ def main():
                             verify_roots=args.verify_roots, verify_rollouts=args.verify_rollouts,
                             verify_topq=args.verify_topq,
                             replan_hyst=args.replan_hyst,
-                            local_bank_k=args.local_bank_k, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
+                            local_bank_k=args.local_bank_k, bank_filter=args.bank_filter,
+                            flow_steps=args.flow_steps, flow_temp=args.flow_temp,
                             guide_scale=args.guide_scale, guide_every=args.guide_every, guide_clip=args.guide_clip,
                             p_direct=args.p_direct, goal_snap=args.goal_snap, min_hop_dist=args.min_hop_dist,
                             search=args.search, p_hi=args.p_hi, p_lo=args.p_lo,
@@ -592,6 +600,7 @@ def main():
         'option': args.option or '', 'tag': args.tag, 'frac': args.frac,
         'search': args.search if args.method == 'hier' else '',
         **({'n_hops_plan': args.n_hops, 'w_tau': args.w_tau, 'w_dist': args.w_dist, 'w_fail': args.w_fail,
+            'w_unc': args.w_unc, 'p_lcb': args.p_lcb, 'bank_filter': args.bank_filter,
             'p_min': args.p_min, 'min_hop_dist': args.min_hop_dist, 'p_direct': args.p_direct,
             'goal_snap': int(args.goal_snap),
             'commit': int(args.commit), 'bank_sample': args.bank_sample, 'noise': args.noise,

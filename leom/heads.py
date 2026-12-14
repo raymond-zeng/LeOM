@@ -457,3 +457,83 @@ class OptionModel(nn.Module):
             return land[:, 0]
         w = mode_logits.softmax(-1)
         return (w[..., None] * land).sum(1)
+
+
+class OptionEnsemble(nn.Module):
+    """Deep ensemble of E OptionModels exposing epistemic uncertainty and
+    calibrated probabilities. Drop-in compatible with OptionModel."""
+
+    def __init__(self, models: list[OptionModel]):
+        super().__init__()
+        if not models:
+            raise ValueError('OptionEnsemble requires at least one OptionModel')
+        self.models = nn.ModuleList(models)
+        self.latent_dim = models[0].latent_dim
+        self.n_modes = models[0].n_modes
+        self.register_buffer('logit_scale', torch.tensor(1.0))
+        self.register_buffer('logit_bias', torch.tensor(0.0))
+        self.register_buffer('unc_alpha', torch.tensor(0.0))
+
+    def _raw_forward(self, z: torch.Tensor, c: torch.Tensor) -> dict[str, torch.Tensor]:
+        outs = [m(z, c) for m in self.models]
+        if len(outs) == 1:
+            out = dict(outs[0])
+            zeros = z.new_zeros(len(z))
+            out['unc'] = zeros
+            out['unc_p'] = zeros
+            out['unc_tau'] = zeros
+            return out
+        lands = torch.stack([o['landing'] for o in outs], 0)
+        taus = torch.stack([o['tau'] for o in outs], 0)
+        ps = torch.sigmoid(torch.stack([o['p_logit'] for o in outs], 0))
+        landing = lands.mean(0)
+        p_mean = ps.mean(0).clamp(1e-6, 1.0 - 1e-6)
+        unc = (lands - landing[None]).pow(2).sum(-1).mean(0).sqrt()
+        return {
+            'landings': torch.cat([o['landings'] for o in outs], 1),
+            'mode_logits': torch.cat([F.log_softmax(o['mode_logits'], -1) for o in outs], -1),
+            'landing': landing,
+            'tau': taus.mean(0),
+            'p_logit': torch.logit(p_mean),
+            'unc': unc,
+            'unc_p': ps.std(0, unbiased=False),
+            'unc_tau': taus.std(0, unbiased=False),
+        }
+
+    def forward(self, z: torch.Tensor, c: torch.Tensor) -> dict[str, torch.Tensor]:
+        out = self._raw_forward(z, c)
+        out['p_logit'] = out['p_logit'] * self.logit_scale + self.logit_bias - self.unc_alpha * out['unc']
+        return out
+
+    def fit_calibration(self, z: torch.Tensor, c: torch.Tensor, y: torch.Tensor,
+                        batch: int = 4096, steps: int = 300, lr: float = 0.05) -> dict[str, float]:
+        """Fit temperature, bias, and nonnegative epistemic shrinkage alpha on held-out hops."""
+        raw_logits, uncs = [], []
+        with torch.no_grad():
+            for i in range(0, len(z), batch):
+                raw = self._raw_forward(z[i:i + batch], c[i:i + batch])
+                raw_logits.append(raw['p_logit'].detach())
+                uncs.append(raw['unc'].detach())
+        logits = torch.cat(raw_logits)
+        unc = torch.cat(uncs)
+        target = y.float().to(logits.device)
+        dev = logits.device
+        log_scale = torch.zeros((), device=dev, requires_grad=True)
+        bias = torch.zeros((), device=dev, requires_grad=True)
+        raw_alpha = torch.full((), -3.0, device=dev, requires_grad=True)
+        opt = torch.optim.Adam([log_scale, bias, raw_alpha], lr=lr)
+        for _ in range(steps):
+            opt.zero_grad()
+            cal_logit = logits * log_scale.exp() + bias - F.softplus(raw_alpha) * unc
+            loss = F.binary_cross_entropy_with_logits(cal_logit, target) + 1e-4 * (log_scale.pow(2) + bias.pow(2))
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            self.logit_scale.copy_(log_scale.exp().detach())
+            self.logit_bias.copy_(bias.detach())
+            self.unc_alpha.copy_(F.softplus(raw_alpha).detach())
+        return {
+            'cal_scale': float(self.logit_scale),
+            'cal_bias': float(self.logit_bias),
+            'cal_alpha': float(self.unc_alpha),
+        }

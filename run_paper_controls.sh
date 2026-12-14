@@ -40,6 +40,8 @@ PUSHT_OPT_QRL="runs/pusht/option_pr1_s${SEED}.pt"
 PUSHT_OPT_ANISO_QRL="runs/pusht/option_aniso_pr1_x0p2_s${SEED}.pt"
 PUSHT_OPT_SMDP="runs/pusht/option_fm_smdp_s${SEED}.pt"
 PUSHT_OPT_ANISO_SMDP="runs/pusht/option_aniso_fm_smdp_x0p2_s${SEED}.pt"
+PUSHT_OPT_ENS4="runs/pusht/option_ens4_pr1_s${SEED}.pt"
+PUSHT_ODOM="runs/pusht/odom_s${SEED}.pt"
 
 CUBE_CKPT="${CUBE_CKPT:-quentinll/lewm-cube}"
 CUBE_LAT="${CUBE_LAT:-latents/cube.pt}"
@@ -549,6 +551,106 @@ beam_v5_pusht_150)
   if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "q4" ]; then
     python -m leom.evaluate "${COMMON[@]}" "${VERIFY_ARGS[@]}" --verify-topq 4 \
       --tag "beam5_rel_fm_hilbert_r512_v32x8_q4_div0_nogate_off150_s${SEED}"
+  fi
+  ;;
+
+track1_odom_train)
+  python -m leom.train_odom --task pusht --latents "$PUSHT_LAT" \
+    --k-max 8 --steps 20000 --batch 1024 --out "$PUSHT_ODOM" --seed "$SEED"
+  ;;
+
+track1_ens_train)
+  python -m leom.train_option --task pusht --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS" \
+    --lewm "$PUSHT_CKPT" --subgoal "$PUSHT_SUB_FM" --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" \
+    --rounds 10 --pool 100000 --steps-per-round 4000 --mix-bank 0.25 \
+    --ensemble 4 --bootstrap-frac 0.75 --calibrate \
+    --out "$PUSHT_OPT_ENS4" --seed "$SEED"
+  ;;
+
+track1_pusht_150)
+  COMMON=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --cost hilbert --w-dist 4
+    --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val --trace
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ens_learned" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --search learned --w-unc 0.5 --p-lcb 1.0 \
+      --tag "track1_ens4_learned_hilbert_wu0p5_lcb1_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ens_tree_norisk" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 --w-unc 0.0 --p-lcb 0.0 \
+      --tag "track1_ens4_tree_sm2_wu0_lcb0_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ens_tree_sm2" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 --w-unc 0.5 --p-lcb 1.0 \
+      --tag "track1_ens4_tree_sm2_wu0p5_lcb1_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ens_beam5_q2" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --search beam --beam-root 512 --n-hops 5 --verify-roots 32 --verify-rollouts 8 --verify-topq 2 \
+      --w-unc 0.5 --p-lcb 1.0 \
+      --tag "track1_ens4_beam5_q2_wu0p5_lcb1_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "odom_tree_sm2" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_QRL" \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 \
+      --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track1_odom_tree_sm2_nogate_off150_s${SEED}"
+  fi
+  ;;
+
+track2_cross_pusht)
+  COMMON=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --cross-episode --method hier --cost hilbert --w-dist 4
+    --subgoal "$PUSHT_SUB_FM" --snap 0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 25 --budget 300 --num-eval 500 --seed "$SEED" --eval-split val --trace
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "learned_odom" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_QRL" --mix-bank 0.0 \
+      --search learned --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track2_cross_pusht_learned_odom_nogate_b300_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "tree_odom" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_QRL" --mix-bank 0.0 \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 \
+      --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track2_cross_pusht_tree_sm2_odom_nogate_b300_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "tree_reach_ens" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --mix-bank 0.3 --bank-sample 16384 --local-bank-k 256 --bank-filter reach \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 \
+      --w-unc 0.5 --p-lcb 1.0 --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track2_cross_pusht_tree_sm2_ens4_reach_odom_b300_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "funnel_reach_ens" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --mix-bank 0.3 --bank-sample 16384 --local-bank-k 256 --bank-filter reach \
+      --search beam --beam-width 16 --beam-branch 16 --beam-root 128 --n-hops 5 \
+      --beam-k-strat --beam-funnel \
+      --w-unc 0.5 --p-lcb 1.0 --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track2_cross_pusht_funnel_ens4_reach_odom_b300_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "headcem_tree" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --mix-bank 0.3 --bank-sample 16384 --local-bank-k 256 --bank-filter reach \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 \
+      --w-unc 0.5 --p-lcb 1.0 --controller head+cem --cem-samples 64 --cem-iters 5 \
+      --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track2_cross_pusht_headcem_tree_ens4_reach_odom_b300_s${SEED}"
   fi
   ;;
 

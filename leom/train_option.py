@@ -29,14 +29,14 @@ from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_ato
 from leom.controller import Weakened, make_controller
 from leom.data import LatentBuffer
 from leom.distance import make_cost
-from leom.heads import OptionModel, QuasimetricHead
+from leom.heads import OptionEnsemble, OptionModel, QuasimetricHead
 from leom.hops import SOURCES, CommandProposal, PairPool, generate_hops, generate_chained_hops
 from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import load_lewm
 from leom.metrics import anchor_candidates, per_anchor_spearman, reliability
 from leom.planner import CommandPlanner, HierAgent, PlannerConfig, imagined_episodes
-from leom.stage2 import (ImaginedTrajPool, dH_smdp_step, dH_step, evaluate_option_model,
-                         label_mask, option_step, subgoal_adapt_step)
+from leom.stage2 import (ImaginedTrajPool, calibrate_option_ensemble, dH_smdp_step, dH_step,
+                         evaluate_option_model, label_mask, option_step, subgoal_adapt_step)
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
 from leom.train_subgoal import load_subgoal, subgoal_checkpoint
@@ -156,6 +156,12 @@ def main():
                     help='per-step discount factor for --dH-loss smdp_td')
     ap.add_argument('--dH-tau-ema', type=float, default=0.005,
                     help='target EMA rate for --dH-loss smdp_td')
+    ap.add_argument('--ensemble', type=int, default=1,
+                    help='number of bootstrapped OptionModels in OptionEnsemble')
+    ap.add_argument('--bootstrap-frac', type=float, default=0.75,
+                    help='fraction of pool hops visible to each ensemble member when --ensemble > 1')
+    ap.add_argument('--calibrate', action='store_true',
+                    help='fit held-out logit temperature and epistemic shrinkage on half of val_hops')
     ap.add_argument('--ngc', action='store_true', help='include NGC in the ladder eval')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
@@ -175,14 +181,35 @@ def main():
     unc = ens.disagreement if ens is not None and args.u_max_q < 1 else None
 
     D = buf.latent_dim
-    om = OptionModel(D, hidden=args.hidden, n_modes=args.n_modes).to(dev)
+    if args.ensemble > 1:
+        models = []
+        for e in range(args.ensemble):
+            with torch.random.fork_rng(devices=[dev] if dev.type == 'cuda' else []):
+                torch.manual_seed(args.seed + 1009 * e)
+                models.append(OptionModel(D, hidden=args.hidden, n_modes=args.n_modes).to(dev))
+        om = OptionEnsemble(models).to(dev)
+    else:
+        models = None
+        om = OptionModel(D, hidden=args.hidden, n_modes=args.n_modes).to(dev)
     dH = QuasimetricHead(D).to(dev)
     if args.init:
         ck = torch.load(args.init, map_location=dev, weights_only=False)
-        om.load_state_dict(ck['option_model'])
+        if 'option_ensemble' in ck and models is not None:
+            for m, sd in zip(models, ck['option_ensemble']):
+                m.load_state_dict(sd)
+        elif models is not None:
+            for m in models:
+                m.load_state_dict(ck['option_model'])
+        else:
+            om.load_state_dict(ck['option_model'])
         dH.load_state_dict(ck['dH'])
     reg = LossRegistry().add('option', 1.0, False).add('dH', 1.0, False).check_cap()
-    opt_om = torch.optim.AdamW(om.parameters(), lr=args.lr, weight_decay=1e-4)
+    if models is not None:
+        opts_om = [torch.optim.AdamW(m.parameters(), lr=args.lr, weight_decay=1e-4) for m in models]
+        opt_om = None
+    else:
+        opts_om = None
+        opt_om = torch.optim.AdamW(om.parameters(), lr=args.lr, weight_decay=1e-4)
     opt_dH = torch.optim.AdamW(dH.parameters(), lr=args.lr, weight_decay=1e-4)
     dual = QRLDual().to(dev)
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
@@ -202,22 +229,24 @@ def main():
     pairs = PairPool()
     val_prop = CommandProposal(val, T, weights={**CommandProposal.DEFAULT_WEIGHTS, 'planner': 0})
     val_hops = generate_hops(ll, pi, val, val_prop, 8192, T, eps, unc, gen=gen)
+    val_eval_hops = val_hops.index(slice(0, len(val_hops) // 2)) if args.calibrate else val_hops
+    val_cal_hops = val_hops.index(slice(len(val_hops) // 2, len(val_hops))) if args.calibrate else None
     ngc = make_cost('ngc', buffer=buf) if args.ngc else None
     tag = run_tag(ctrl=args.controller, T=T, frac=args.frac, s=args.seed)
     log = CSVLog(results_dir(args.task) / f'option_{tag}.csv')
-    print(f'[option] D={D} T_max={T} eps={eps:.4f} controller={args.controller} '
+    print(f'[option] D={D} T_max={T} eps={eps:.4f} controller={args.controller} ens={args.ensemble} '
           f'val imagined success={val_hops.success.float().mean():.3f} {reg.describe()}')
 
     def evaluate(step, rnd, extra=None):
         om.eval()
         dH.eval()
         with torch.no_grad():
-            row = {'step': step, 'round': rnd, **evaluate_option_model(om, val_hops)}
-            p = torch.sigmoid(om(val_hops.z0, val_hops.command)['p_logit'])
+            row = {'step': step, 'round': rnd, **evaluate_option_model(om, val_eval_hops)}
+            p = torch.sigmoid(om(val_eval_hops.z0, val_eval_hops.command)['p_logit'])
             for i, s in enumerate(SOURCES):
-                m = val_hops.source == i
+                m = val_eval_hops.source == i
                 if m.sum() > 50:
-                    row[f'ece_{s}'] = reliability(p[m], val_hops.success[m])[0]
+                    row[f'ece_{s}'] = reliability(p[m], val_eval_hops.success[m])[0]
             row.update(ladder_eval({**heads, 'dH': dH}, val, ngc, gen))
         row.update(extra or {})
         print(f'[option {step}] {fmt(row)}')
@@ -233,8 +262,13 @@ def main():
         if args.subgoal_out else out.with_name(f'{out.stem}.subgoal.pt')
     )
     state_path = out.with_name(f'{out.stem}.state.pt')
-    parts = {'option_model': om, 'dH': dH, 'opt_om': opt_om, 'opt_dH': opt_dH,
+    parts = {'option_model': om, 'dH': dH, 'opt_dH': opt_dH,
              'dual': dual, 'dual_opt': dual_opt}
+    if opts_om is not None:
+        for i, opt_i in enumerate(opts_om):
+            parts[f'opt_om_{i}'] = opt_i
+    else:
+        parts['opt_om'] = opt_om
     if dH_target is not None:
         parts['dH_target'] = dH_target
     if args.adapt_subgoal:
@@ -284,10 +318,28 @@ def main():
             for cp in chained_pools[1:]:
                 chained_hops = chained_hops.cat(cp)
 
+        member_pools = None
+        if models is not None:
+            m_n = max(1, int(len(hops) * args.bootstrap_frac))
+            member_pools = [
+                torch.randperm(len(hops), generator=gen).to(dev)[:m_n]
+                if m_n < len(hops) else torch.arange(len(hops), device=dev)
+                for _ in models
+            ]
+
         for _ in range(args.steps_per_round):
             step += 1
             idx = torch.randint(len(hops), (args.batch,), generator=gen).to(dev)
-            st = option_step(om, opt_om, hops, idx, keep, args.w_tau)
+            if models is not None:
+                st = {}
+                for e, (m_e, opt_e) in enumerate(zip(models, opts_om)):
+                    mp = member_pools[e]
+                    idx_e = mp[torch.randint(len(mp), (args.batch,), generator=gen).to(dev)]
+                    st_e = option_step(m_e, opt_e, hops, idx_e, keep, args.w_tau)
+                    if e == 0:
+                        st = st_e
+            else:
+                st = option_step(om, opt_om, hops, idx, keep, args.w_tau)
             ch_idx = None
             if chained_hops is not None and len(chained_hops) > 0:
                 ch_idx = torch.randint(len(chained_hops), (min(args.batch, len(chained_hops)),), generator=gen).to(dev)
@@ -327,18 +379,30 @@ def main():
             st.update(sg_st)
         else:
             im = imagined_episodes(ll, agent, buf, args.coverage_episodes, args.coverage_steps, gen)
+        if args.calibrate and val_cal_hops is not None:
+            om.eval()
+            st.update(calibrate_option_ensemble(om, val_cal_hops))
         evaluate(step, rnd, {
             **st, 'pool_success': new.success.float().mean().item(),
             'masked_frac': 1 - keep.float().mean().item(), 'pairs': len(pairs),
             'imagined_episode_success': im, 'u_max': u_max,
         })
         ck = {
-            'option_model': om.state_dict(), 'dH': dH.state_dict(),
+            'option_model': (models[0] if models is not None else om).state_dict(),
+            'dH': dH.state_dict(),
             'cfg': {'latent_dim': D, 'hidden': args.hidden, 'n_modes': args.n_modes,
                     'T_max': T, 'eps': eps, 'u_max': u_max,
-                    'dH_loss': args.dH_loss, 'dH_gamma': args.dH_gamma},
+                    'dH_loss': args.dH_loss, 'dH_gamma': args.dH_gamma,
+                    'ensemble': args.ensemble},
             'args': vars(args),
         }
+        if models is not None:
+            ck['option_ensemble'] = [m.state_dict() for m in models]
+            ck['cal'] = {
+                'logit_scale': float(om.logit_scale),
+                'logit_bias': float(om.logit_bias),
+                'unc_alpha': float(om.unc_alpha),
+            }
         save_atomic(ck, out)  # latest, read by evaluate
         save_atomic(ck, out.with_name(f'{out.stem}.round{rnd}.pt'))  # kept
         if args.adapt_subgoal:
@@ -350,14 +414,45 @@ def main():
                      **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 
-def load_option(path, device='cpu'):
+def _load_single_option(path):
     ck = torch.load(path, map_location='cpu', weights_only=False)
     c = ck['cfg']
-    om = OptionModel(c['latent_dim'], hidden=c['hidden'], n_modes=c['n_modes'])
-    om.load_state_dict(ck['option_model'])
+    if 'option_ensemble' in ck:
+        ms = []
+        for sd in ck['option_ensemble']:
+            m = OptionModel(c['latent_dim'], hidden=c['hidden'], n_modes=c['n_modes'])
+            m.load_state_dict(sd)
+            ms.append(m)
+        om = OptionEnsemble(ms)
+        if 'cal' in ck:
+            om.logit_scale.fill_(ck['cal']['logit_scale'])
+            om.logit_bias.fill_(ck['cal']['logit_bias'])
+            om.unc_alpha.fill_(ck['cal']['unc_alpha'])
+    else:
+        om = OptionModel(c['latent_dim'], hidden=c['hidden'], n_modes=c['n_modes'])
+        om.load_state_dict(ck['option_model'])
     dH = QuasimetricHead(c['latent_dim'])
     dH.load_state_dict(ck['dH'])
-    return om.to(device).eval(), dH.to(device).eval(), c
+    return om, dH, c
+
+
+def load_option(path, device='cpu'):
+    paths = [p.strip() for p in str(path).split(',') if p.strip()]
+    if len(paths) == 1:
+        om, dH, c = _load_single_option(paths[0])
+        return om.to(device).eval(), dH.to(device).eval(), c
+    models = []
+    dH0, c0 = None, None
+    for p in paths:
+        om_i, dH_i, c_i = _load_single_option(p)
+        if dH0 is None:
+            dH0, c0 = dH_i, c_i
+        if isinstance(om_i, OptionEnsemble):
+            models.extend(list(om_i.models))
+        else:
+            models.append(om_i)
+    ens = OptionEnsemble(models)
+    return ens.to(device).eval(), dH0.to(device).eval(), c0
 
 
 if __name__ == '__main__':

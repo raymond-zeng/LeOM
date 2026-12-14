@@ -12,7 +12,7 @@ from leom.distance import hop_qrl_step, hop_smdp_td_step
 from leom.heads import FlowMatchingSubgoalHead
 from leom.hops import Hops
 from leom.losses import option_loss
-from leom.metrics import reliability
+from leom.metrics import auroc, reliability
 from leom.train_subgoal import sample as sample_subgoal_batch
 
 
@@ -234,19 +234,22 @@ def subgoal_adapt_step(proposer, opt, om, cost_fn, hops: Hops, keep: torch.Tenso
 @torch.no_grad()
 def evaluate_option_model(om, hops: Hops, batch=4096):
     """Calibration against labels it was not trained on: ECE of predicted
-    success, |tau error| on successes, landing error, and accuracy."""
-    ps, taus, lands = [], [], []
+    success, |tau error| on successes, landing error, accuracy, and
+    failure discrimination."""
+    ps, taus, lands, uncs = [], [], [], []
     for i in range(0, len(hops), batch):
         h = hops.index(slice(i, i + batch))
         out = om(h.z0, h.command)
         ps.append(torch.sigmoid(out['p_logit']))
         taus.append(out['tau'])
         lands.append(out['landing'])
+        if 'unc' in out:
+            uncs.append(out['unc'])
     p, tau, land = torch.cat(ps), torch.cat(taus), torch.cat(lands)
     y = hops.success
     ece, _ = reliability(p, y)
     ok = y.bool()
-    return {
+    row = {
         'ece': ece,
         'acc': ((p > 0.5) == ok).float().mean().item(),
         'success_rate': ok.float().mean().item(),
@@ -254,7 +257,23 @@ def evaluate_option_model(om, hops: Hops, batch=4096):
         'land_err': (land - hops.landing).norm(dim=-1).mean().item(),
         'land_err_rel': ((land - hops.landing).norm(dim=-1).mean()
                          / (hops.landing - hops.z0).norm(dim=-1).mean().clamp(min=1e-8)).item(),
+        'p_ok': p[ok].mean().item() if ok.any() else float('nan'),
+        'p_fail': p[~ok].mean().item() if (~ok).any() else float('nan'),
+        'fail_auroc': auroc(1.0 - p, ~ok),
     }
+    if uncs:
+        unc = torch.cat(uncs)
+        row['unc_ok'] = unc[ok].mean().item() if ok.any() else float('nan')
+        row['unc_fail'] = unc[~ok].mean().item() if (~ok).any() else float('nan')
+        row['unc_auroc'] = auroc(unc, ~ok)
+    return row
+
+
+def calibrate_option_ensemble(om, hops: Hops, batch: int = 4096) -> dict[str, float]:
+    """Fit OptionEnsemble's post-hoc calibration parameters on held-out hops."""
+    if not hasattr(om, 'fit_calibration'):
+        return {}
+    return om.fit_calibration(hops.z0, hops.command, hops.success, batch=batch)
 
 
 def finetune_on_real_hops(om, opt, real: Hops, imagined: Hops | None = None,
