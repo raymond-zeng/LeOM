@@ -342,6 +342,12 @@ def main():
                     help='search=beam: softmin Bellman backup inverse temperature (>0 for tree backup)')
     ap.add_argument('--beam-tree-fanout', default=PlannerConfig.beam_tree_fanout,
                     help='search=beam: comma-separated branching factors per depth for exact tree backup')
+    ap.add_argument('--verify-roots', type=int, default=PlannerConfig.verify_roots,
+                    help='search=beam: Stage-2 root verification count after full-K rollout (0: off)')
+    ap.add_argument('--verify-rollouts', type=int, default=PlannerConfig.verify_rollouts,
+                    help='search=beam: continuations evaluated per verified root')
+    ap.add_argument('--verify-topq', type=int, default=PlannerConfig.verify_topq,
+                    help='search=beam: score verified root by mean of its best topq continuations')
     ap.add_argument('--replan-hyst', type=float, default=PlannerConfig.replan_hyst,
                     help='search=beam: MPC hysteresis margin to keep shifted previous plan')
     ap.add_argument('--local-bank-k', type=int, default=PlannerConfig.local_bank_k,
@@ -488,6 +494,8 @@ def main():
                             beam_root=args.beam_root, beam_div=args.beam_div,
                             beam_k_strat=args.beam_k_strat, beam_funnel=args.beam_funnel,
                             beam_softmin=args.beam_softmin, beam_tree_fanout=args.beam_tree_fanout,
+                            verify_roots=args.verify_roots, verify_rollouts=args.verify_rollouts,
+                            verify_topq=args.verify_topq,
                             replan_hyst=args.replan_hyst,
                             local_bank_k=args.local_bank_k, flow_steps=args.flow_steps, flow_temp=args.flow_temp,
                             guide_scale=args.guide_scale, guide_every=args.guide_every, guide_clip=args.guide_clip,

@@ -526,6 +526,32 @@ beam_v4_pusht_150)
   fi
   ;;
 
+beam_v5_pusht_150)
+  COMMON=(
+    --task pusht --lewm "$PUSHT_CKPT" --latents "$PUSHT_LAT" --heads "$PUSHT_HEADS"
+    --method hier --option "$PUSHT_OPT_QRL" --cost hilbert --w-dist 4
+    --subgoal "$PUSHT_SUB_FM" --snap 0 --mix-bank 0.0
+    --flow-steps "$FLOW_STEPS" --flow-temp "$FLOW_TEMP" --p-direct 0.0 --min-hop-dist 5.0
+    --goal-offset 150 --budget 300 --num-eval 1000 --seed "$SEED" --eval-split val --trace
+  )
+  VERIFY_ARGS=(
+    --search beam --beam-root 512 --n-hops 5 --beam-div 0.0
+    --verify-roots 32 --verify-rollouts 8 --replan-hyst 0.0
+  )
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "q1" ]; then
+    python -m leom.evaluate "${COMMON[@]}" "${VERIFY_ARGS[@]}" --verify-topq 1 \
+      --tag "beam5_rel_fm_hilbert_r512_v32x8_q1_div0_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "q2" ]; then
+    python -m leom.evaluate "${COMMON[@]}" "${VERIFY_ARGS[@]}" --verify-topq 2 \
+      --tag "beam5_rel_fm_hilbert_r512_v32x8_q2_div0_nogate_off150_s${SEED}"
+  fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "q4" ]; then
+    python -m leom.evaluate "${COMMON[@]}" "${VERIFY_ARGS[@]}" --verify-topq 4 \
+      --tag "beam5_rel_fm_hilbert_r512_v32x8_q4_div0_nogate_off150_s${SEED}"
+  fi
+  ;;
+
 *)
   echo "Unknown STAGE=$STAGE"
   exit 1

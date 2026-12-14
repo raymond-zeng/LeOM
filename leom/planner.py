@@ -55,6 +55,9 @@ class PlannerConfig:
     beam_funnel: bool = False  # 'beam': wide-to-narrow frontier (4*W -> 2*W -> W) at constant W*M work
     beam_softmin: float = 0.0  # 'beam': softmin Bellman backup inverse temperature (>0 for expectimax tree backup)
     beam_tree_fanout: str = ''  # 'beam': comma-separated tree fanouts per depth (e.g. '64,4,3,3')
+    verify_roots: int = 0  # 'beam': Stage-2 root verification count (0: off; >0: roll out full-K then verify top-W)
+    verify_rollouts: int = 8  # 'beam' verify: continuations per verified root (including Stage-1 trajectory)
+    verify_topq: int = 2  # 'beam' verify: score each verified root by mean of its best `verify_topq` continuations
     replan_hyst: float = 0.0  # MPC hysteresis: keep shifted previous plan if within this margin of fresh plan
     local_bank_k: int = 128  # 'beam': local reachable bank pool per frontier state when mix_bank > 0
     flow_steps: int = 0  # override FlowMatchingSubgoalHead Euler steps (0: model default)
@@ -659,6 +662,157 @@ class CommandPlanner:
         return out_cmds, {'tau': out_taus, 'p': out_ps, 'landing': out_lands, 'k_best': out_k}
 
     @torch.no_grad()
+    def plan_verify(self, z, g, prev=None, prev_mask=None):
+        """Two-stage Shoot-and-Verify: full-horizon root discovery followed by multi-rollout consensus."""
+        c = self.cfg
+        B, D = z.shape
+        K = max(1, c.n_hops)
+        S = max(1, c.beam_root if c.beam_root > 0 else c.samples * c.iters)
+        W_ver = min(S, max(1, c.verify_roots))
+        M_ver = max(1, c.verify_rollouts)
+        max_b = max(1, 16384 // max(1, max(S, W_ver * M_ver)))
+        if B > max_b:
+            chunks = [
+                self.plan_verify(
+                    z[i:i + max_b], g[i:i + max_b],
+                    None if prev is None else prev[i:i + max_b],
+                    None if prev_mask is None else prev_mask[i:i + max_b],
+                )
+                for i in range(0, B, max_b)
+            ]
+            return torch.cat([ch[0] for ch in chunks], 0), {k: torch.cat([ch[1][k] for ch in chunks], 0) for k in chunks[0][1]}
+
+        nodes = self._beam_prep(z)
+        prev_total = prev_pred = still_prev = None
+        if prev is not None and (c.replan_hyst > 0.0 or (M_ver == 1)):
+            valid_prev = torch.ones(B, dtype=torch.bool, device=z.device) if prev_mask is None else prev_mask
+            if valid_prev.any():
+                pc, pp = self.evaluate(z, g, prev[:, None])
+                prev_total = torch.where(valid_prev, pc[:, 0], float('inf'))
+                prev_pred = pp
+                still_prev = valid_prev.clone()
+
+        # Stage 1: S single-pass K-hop rollouts (no greedy depth-0 pruning).
+        prev_first = prev[:, 0] if prev is not None else None
+        ck0, _ = self._beam_candidates(z, g, S, cyclic_k=True, nodes=nodes,
+                                       prev_first=prev_first, include_goal=True)
+        zk = z.repeat_interleave(S, 0)
+        gg = g.repeat_interleave(S, 0)
+        run = torch.zeros(B * S, device=z.device)
+        best = torch.full((B * S,), float('inf'), device=z.device)
+        k_best = torch.zeros(B * S, dtype=torch.long, device=z.device)
+        direct = torch.zeros(B, S, dtype=torch.bool, device=z.device)
+        direct[:, 0] = True
+        non_direct = ~direct.flatten()
+
+        cmds_s1, lands_s1, taus_s1, ps_s1 = [], [], [], []
+        run0_b = stop0_b = land0_b = None
+        for d in range(K):
+            if d == 0:
+                ck = ck0.reshape(B * S, D)
+            else:
+                ck = gg.clone()
+                if non_direct.any():
+                    ck[non_direct] = self._beam_candidates(
+                        zk[non_direct], gg[non_direct], 1, cyclic_k=False, nodes=nodes, include_goal=False,
+                    )[0][:, 0]
+            out = self.om(zk, ck)
+            self.om_rows += len(ck)
+            run, total, zk, p = self._step_score(zk, ck, out, gg, run)
+            k_best = torch.where(total < best, torch.full_like(k_best, d), k_best)
+            best = torch.minimum(best, total)
+            cmds_s1.append(ck.view(B, S, D))
+            lands_s1.append(zk.view(B, S, D))
+            taus_s1.append(out['tau'].view(B, S))
+            ps_s1.append(p.view(B, S))
+            if d == 0:
+                run0_b = run.view(B, S).clone()
+                stop0_b = total.view(B, S).clone()
+                land0_b = zk.view(B, S, D).clone()
+
+        s1_best = best.view(B, S)
+        s1_cmds = torch.stack(cmds_s1, 2)
+        s1_lands = torch.stack(lands_s1, 2)
+        s1_taus = torch.stack(taus_s1, 2)
+        s1_ps = torch.stack(ps_s1, 2)
+        s1_kbest = k_best.view(B, S)
+
+        top_r = self._select_beam(s1_best, land0_b, W_ver, c.beam_div)
+        M2 = M_ver - 1
+        if M2 > 0 and K > 1:
+            z_r = land0_b.gather(1, top_r[..., None].expand(-1, -1, D))
+            run_r = run0_b.gather(1, top_r)
+            stop0_r = stop0_b.gather(1, top_r)
+            cmd0_r = s1_cmds[:, :, 0].gather(1, top_r[..., None].expand(-1, -1, D))
+            tau0_r = s1_taus[:, :, 0].gather(1, top_r)
+            p0_r = s1_ps[:, :, 0].gather(1, top_r)
+
+            N2 = B * W_ver * M2
+            zk2 = z_r.unsqueeze(2).expand(B, W_ver, M2, D).reshape(N2, D)
+            gg2 = g[:, None, None, :].expand(B, W_ver, M2, D).reshape(N2, D)
+            run2 = run_r.unsqueeze(2).expand(B, W_ver, M2).reshape(N2)
+            best2 = stop0_r.unsqueeze(2).expand(B, W_ver, M2).reshape(N2).clone()
+            k2 = torch.zeros(N2, dtype=torch.long, device=z.device)
+            cmds2 = [cmd0_r.unsqueeze(2).expand(B, W_ver, M2, D).reshape(N2, D)]
+            lands2 = [zk2.clone()]
+            taus2 = [tau0_r.unsqueeze(2).expand(B, W_ver, M2).reshape(N2)]
+            ps2 = [p0_r.unsqueeze(2).expand(B, W_ver, M2).reshape(N2)]
+
+            for _d in range(1, K):
+                ck2 = self._beam_candidates(zk2, gg2, 1, cyclic_k=False, nodes=nodes, include_goal=False)[0][:, 0]
+                out2 = self.om(zk2, ck2)
+                self.om_rows += len(ck2)
+                run2, total2, zk2, p2 = self._step_score(zk2, ck2, out2, gg2, run2)
+                k2 = torch.where(total2 < best2, torch.full_like(k2, _d), k2)
+                best2 = torch.minimum(best2, total2)
+                cmds2.append(ck2)
+                lands2.append(zk2)
+                taus2.append(out2['tau'])
+                ps2.append(p2)
+
+            all_scores = torch.cat([s1_best.gather(1, top_r).unsqueeze(-1), best2.view(B, W_ver, M2)], dim=-1)
+            q = min(max(1, c.verify_topq), M_ver)
+            root_score = all_scores.topk(q, dim=-1, largest=False).values.mean(dim=-1)
+            win_score, win_loc = root_score.min(dim=1)
+            ar = torch.arange(B, device=z.device)
+            best_m = all_scores[ar, win_loc].argmin(dim=-1)
+
+            all_cmds = torch.cat([s1_cmds.gather(1, top_r[..., None, None].expand(-1, -1, K, D)).unsqueeze(2),
+                                  torch.stack(cmds2, 1).view(B, W_ver, M2, K, D)], dim=2)
+            all_lands = torch.cat([s1_lands.gather(1, top_r[..., None, None].expand(-1, -1, K, D)).unsqueeze(2),
+                                   torch.stack(lands2, 1).view(B, W_ver, M2, K, D)], dim=2)
+            all_taus = torch.cat([s1_taus.gather(1, top_r[..., None].expand(-1, -1, K)).unsqueeze(2),
+                                  torch.stack(taus2, 1).view(B, W_ver, M2, K)], dim=2)
+            all_ps = torch.cat([s1_ps.gather(1, top_r[..., None].expand(-1, -1, K)).unsqueeze(2),
+                                torch.stack(ps2, 1).view(B, W_ver, M2, K)], dim=2)
+            all_k = torch.cat([s1_kbest.gather(1, top_r).unsqueeze(2), k2.view(B, W_ver, M2)], dim=2)
+
+            out_cmds = all_cmds[ar, win_loc, best_m]
+            out_lands = all_lands[ar, win_loc, best_m]
+            out_taus = all_taus[ar, win_loc, best_m]
+            out_ps = all_ps[ar, win_loc, best_m]
+            out_k = all_k[ar, win_loc, best_m]
+        else:
+            ar = torch.arange(B, device=z.device)
+            win_score, win_r = s1_best.min(dim=1)
+            out_cmds = s1_cmds[ar, win_r]
+            out_lands = s1_lands[ar, win_r]
+            out_taus = s1_taus[ar, win_r]
+            out_ps = s1_ps[ar, win_r]
+            out_k = s1_kbest[ar, win_r]
+
+        if still_prev is not None:
+            keep_prev = still_prev & ~(win_score < (prev_total - c.replan_hyst))
+            if keep_prev.any():
+                kp = keep_prev[:, None]
+                out_cmds = torch.where(kp[:, :, None], prev, out_cmds)
+                out_lands = torch.where(kp[:, :, None], prev_pred['landing'][:, 0], out_lands)
+                out_taus = torch.where(kp, prev_pred['tau'][:, 0], out_taus)
+                out_ps = torch.where(kp, prev_pred['p'][:, 0], out_ps)
+                out_k = torch.where(keep_prev, prev_pred['k_best'][:, 0], out_k)
+        return out_cmds, {'tau': out_taus, 'p': out_ps, 'landing': out_lands, 'k_best': out_k}
+
+    @torch.no_grad()
     def plan_beam(self, z, g, prev=None, prev_mask=None):
         """Multi-hop option-space beam search over FM and/or local stitching bank proposals.
 
@@ -668,6 +822,8 @@ class CommandPlanner:
         on entries where `prev_mask` is True.
         """
         c = self.cfg
+        if c.verify_roots > 0:
+            return self.plan_verify(z, g, prev=prev, prev_mask=prev_mask)
         if c.beam_tree_fanout:
             return self.plan_tree(z, g, prev=prev, prev_mask=prev_mask)
         B, D, K = z.size(0), z.size(1), c.n_hops

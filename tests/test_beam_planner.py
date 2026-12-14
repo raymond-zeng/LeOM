@@ -95,6 +95,7 @@ def test_beam_search_prefix_stopping_and_chunking():
 
 
 def test_beam_diversity_and_hysteresis():
+    torch.manual_seed(2)
     om = _DetourOM()
     cost = lambda a, b: (a - b).norm(dim=-1)
     fm = FlowMatchingSubgoalHead(latent_dim=2, k_max=4, hidden=32, depth=2, n_steps=2)
@@ -284,6 +285,74 @@ def test_plan_tree_hysteresis_and_prev_mask():
     assert pred['k_best'].max().item() <= 2
     assert torch.allclose(cmds[0], prev[0])
     assert not torch.allclose(cmds[1], prev[1])
+
+
+def test_plan_verify_consensus_and_prev_mask():
+    import torch
+    from leom.planner import CommandPlanner, PlannerConfig
+
+    class _VerifyProp:
+        k_max = 2
+        def __call__(self, z, g, k):
+            at_origin = z[:, 0].abs() < 0.2
+            out = torch.zeros_like(z)
+            out[at_origin] = torch.where((k[at_origin] == 1)[:, None],
+                                         torch.tensor([[1.0, 0.0]]), torch.tensor([[2.0, 0.0]]))
+            # From [1,0], ~50% random glitch vs cliff drop; Stage 2 reveals instability
+            at_cliff = (z[:, 0] - 1.0).abs() < 0.2
+            # Make deterministic via k: k=1 glitch ([9.9,0]), k=2 drop ([0.0,0])
+            out[at_cliff] = torch.where((k[at_cliff] == 1)[:, None],
+                                        torch.tensor([[9.9, 0.0]]), torch.tensor([[0.0, 0.0]]))
+            at_safe = (z[:, 0] - 2.0).abs() < 0.2
+            out[at_safe] = torch.tensor([[9.0, 0.0]])
+            return out
+
+    class _VerifyOM:
+        def __call__(self, z, c):
+            land = c.clone()
+            at_origin = z[:, 0].abs() < 0.2
+            is_goal = (c[:, 0] - 10.0).abs() < 0.2
+            land[at_origin & is_goal] = torch.tensor([0.0, 0.0])
+            return {'landing': land, 'tau': torch.ones(len(z)), 'p_logit': torch.full((len(z),), 5.0)}
+
+    cost = lambda x, y: (x - y).norm(dim=-1)
+    z = torch.zeros(1, 2)
+    g = torch.tensor([[10.0, 0.0]])
+
+    # Root [1,0] hits [9.9,0] ~half the time (cost 0.1) and [0,0] ~half (cost 10.0), so verify_topq=1 sees 0.1
+    # while verify_topq=6 (majority out of 8) sees bad mean > safe basin [2,0] (cost 1.0)
+    torch.manual_seed(0)
+    cfg1 = PlannerConfig(
+        n_hops=2, search='beam', beam_root=4, verify_roots=2, verify_rollouts=8, verify_topq=1,
+        w_tau=0.0, w_fail=0.0, w_dist=1.0, p_direct=0.0,
+    )
+    pl1 = CommandPlanner(_VerifyOM(), cost, None, cfg1, proposer=_VerifyProp())
+    cmds1, _ = pl1.plan(z, g)
+    assert torch.allclose(cmds1[0, 0], torch.tensor([1.0, 0.0]))
+    assert pl1.om_rows == 4 * 2 + 2 * 7 * 1
+
+    torch.manual_seed(0)
+    cfg6 = PlannerConfig(
+        n_hops=2, search='beam', beam_root=4, verify_roots=2, verify_rollouts=8, verify_topq=6,
+        w_tau=0.0, w_fail=0.0, w_dist=1.0, p_direct=0.0,
+    )
+    cmds6, _ = CommandPlanner(_VerifyOM(), cost, None, cfg6, proposer=_VerifyProp()).plan(z, g)
+    assert torch.allclose(cmds6[0, 0], torch.tensor([2.0, 0.0]))
+
+    # Verify prev_mask gating with replan_hyst
+    cfg_h = PlannerConfig(
+        n_hops=2, search='beam', beam_root=4, verify_roots=2, verify_rollouts=4, verify_topq=2,
+        replan_hyst=100.0, p_direct=0.0,
+    )
+    z2 = torch.zeros(2, 2)
+    g2 = torch.tensor([[10.0, 0.0], [10.0, 0.0]])
+    prev = torch.full((2, 2, 2), 3.33)
+    cmds_h, _ = CommandPlanner(_VerifyOM(), cost, None, cfg_h, proposer=_VerifyProp()).plan(
+        z2, g2, prev=prev, prev_mask=torch.tensor([True, False]),
+    )
+    assert torch.allclose(cmds_h[0], prev[0])
+    assert not torch.allclose(cmds_h[1], prev[1])
+
 
 
 
