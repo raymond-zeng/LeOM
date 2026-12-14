@@ -220,14 +220,16 @@ def test_hier_agent_real_calibration_reports_auroc_and_unc():
     s1 = _StubOption(4, logit_val=3.5, ood_shift=3.0)
     ens = OptionEnsemble([s0, s1])
     agent = object.__new__(HierAgent)
-    agent.om = ens
+    dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    agent.om = ens.to(dev)
     N = 20
-    z0 = torch.zeros(N, 4)
-    c = torch.cat([torch.full((10, 4), 0.2), torch.full((10, 4), 2.0)], 0)
-    ok = torch.cat([torch.ones(10, dtype=torch.bool), torch.zeros(10, dtype=torch.bool)])
-    agent.hops = [Hops(z0, c, c, torch.full((N,), 2.0), ok, torch.zeros(N), torch.zeros(N, dtype=torch.long))]
-    p = torch.cat([torch.full((10,), 0.95), torch.full((10,), 0.70)])
-    agent.hop_preds = [torch.stack([p, torch.full((N,), 2.0)], -1)]
+    z0 = torch.zeros(N, 4, device=dev)
+    c = torch.cat([torch.full((10, 4), 0.2, device=dev), torch.full((10, 4), 2.0, device=dev)], 0)
+    ok = torch.cat([torch.ones(10, dtype=torch.bool, device=dev), torch.zeros(10, dtype=torch.bool, device=dev)])
+    agent.hops = [Hops(z0, c, c, torch.full((N,), 2.0, device=dev), ok, torch.zeros(N, device=dev),
+                       torch.zeros(N, dtype=torch.long, device=dev))]
+    p = torch.cat([torch.full((10,), 0.95, device=dev), torch.full((10,), 0.70, device=dev)])
+    agent.hop_preds = [torch.stack([p, torch.full((N,), 2.0, device=dev)], -1)]
     cal = HierAgent.real_calibration(agent)
     assert cal['real_fail_auroc'] > 0.95
     assert cal['real_unc_fail'] > cal['real_unc_ok']

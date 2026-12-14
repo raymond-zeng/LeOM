@@ -1286,10 +1286,11 @@ class HierAgent:
                 if 'unc' in out:
                     uncs.append(out['unc'].cpu())
         if uncs:
+            ok_cpu = ok.cpu()
             unc = torch.cat(uncs)
-            row['real_unc_ok'] = unc[ok].mean().item() if ok.any() else float('nan')
-            row['real_unc_fail'] = unc[~ok].mean().item() if (~ok).any() else float('nan')
-            row['real_unc_auroc'] = auroc(unc, ~ok)
+            row['real_unc_ok'] = unc[ok_cpu].mean().item() if ok_cpu.any() else float('nan')
+            row['real_unc_fail'] = unc[~ok_cpu].mean().item() if (~ok_cpu).any() else float('nan')
+            row['real_unc_auroc'] = auroc(unc, ~ok_cpu)
         return row
 
 

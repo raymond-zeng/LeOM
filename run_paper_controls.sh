@@ -629,7 +629,7 @@ track2_cross_pusht)
   fi
   if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "tree_reach_ens" ]; then
     python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
-      --mix-bank 0.3 --bank-sample 16384 --local-bank-k 256 --bank-filter reach \
+      --mix-bank 0.3 --bank-sample 8192 --local-bank-k 128 --bank-filter reach \
       --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
       --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 \
       --w-unc 0.5 --p-lcb 1.0 --odom "$PUSHT_ODOM" --finish-check model \
@@ -637,7 +637,7 @@ track2_cross_pusht)
   fi
   if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "funnel_reach_ens" ]; then
     python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
-      --mix-bank 0.3 --bank-sample 16384 --local-bank-k 256 --bank-filter reach \
+      --mix-bank 0.3 --bank-sample 8192 --local-bank-k 128 --bank-filter reach \
       --search beam --beam-width 16 --beam-branch 16 --beam-root 128 --n-hops 5 \
       --beam-k-strat --beam-funnel \
       --w-unc 0.5 --p-lcb 1.0 --odom "$PUSHT_ODOM" --finish-check model \
@@ -645,7 +645,7 @@ track2_cross_pusht)
   fi
   if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "headcem_tree" ]; then
     python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
-      --mix-bank 0.3 --bank-sample 16384 --local-bank-k 256 --bank-filter reach \
+      --mix-bank 0.3 --bank-sample 8192 --local-bank-k 128 --bank-filter reach \
       --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
       --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 \
       --w-unc 0.5 --p-lcb 1.0 --controller head+cem --cem-samples 64 --cem-iters 5 \
