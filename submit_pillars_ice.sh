@@ -65,8 +65,18 @@ case "$EXP" in
     j=$(sub p-e5-sg --time=02:00:00 exp5_train_cross_subgoal)
     sub p-e5-ev --dependency=afterok:$j --time=02:00:00 exp5_eval_cross_pusht >/dev/null
     ;;
+  cd_smoke)
+    echo "=== Cube-Double Smoke Test (collect + train_lowlevel + encode + heads + eval) ==="
+    sub cd-smoke --cpus-per-task=4 --time=00:20:00 cd_smoke >/dev/null
+    ;;
+  cd_prep)
+    echo "=== Cube-Double Prep (collect 5000 eps -> fine-tune LeWM -> encode) ==="
+    j1=$(sub cd-col  --cpus-per-task=8 --mem=64G --time=04:00:00 cd_collect)
+    j2=$(sub cd-lewm --dependency=afterok:$j1 --cpus-per-task=6 --mem=64G --time=04:00:00 cd_lewm)
+    sub cd-enc --dependency=afterok:$j2 --cpus-per-task=4 --mem=64G --time=02:00:00 cd_encode >/dev/null
+    ;;
   *)
-    echo "Unknown experiment: $EXP (expected exp1..exp5)" >&2
+    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_smoke, cd_prep)" >&2
     exit 1
     ;;
 esac

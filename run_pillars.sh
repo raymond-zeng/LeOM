@@ -16,7 +16,7 @@
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
-mkdir -p logs runs/pusht runs/tworoom runs/cube
+mkdir -p logs runs/pusht runs/tworoom runs/cube runs/cube_double
 
 export MUJOCO_GL=egl
 export SDL_VIDEODRIVER=dummy
@@ -31,7 +31,7 @@ STAGE="${1:?usage: $0 <stage>}"
 SEED="${SEED:-0}"
 
 export LEOM_RESULTS="${LEOM_RESULTS:-results/pillars}"
-mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/tworoom" "$LEOM_RESULTS/cube"
+mkdir -p "$LEOM_RESULTS/pusht" "$LEOM_RESULTS/tworoom" "$LEOM_RESULTS/cube" "$LEOM_RESULTS/cube-double"
 
 echo "=========================================="
 echo "LeOM Pillars Runner (STAGE=$STAGE, SEED=$SEED)"
@@ -229,6 +229,51 @@ exp5_eval_cross_pusht)
     --no-fallback --p-direct 0.0 --min-hop-dist 5.0 --cross-episode \
     --budget 300 --num-eval 500 --seed "$SEED" --eval-split val \
     --tag "exp5_cross_pusht_stitched_prop_s${SEED}"
+  ;;
+
+# ===========================================================================
+# Cube-Double: Pillar 3 multi-stage benchmark (collect -> fine-tune LeWM -> encode)
+# ===========================================================================
+cd_smoke)
+  SMOKE_DIR="/tmp/leom_cd_smoke_$$"
+  trap 'rm -rf "$SMOKE_DIR"' EXIT
+  python -m leom.collect_cube_double --out "$SMOKE_DIR/ogb_cube_double.lance" \
+    --episodes 4 --max-episode-steps 60 --num-envs 2 --seed 0 --overwrite
+  python -m leom.train_lowlevel --task cube-double \
+    --dataset "$SMOKE_DIR/ogb_cube_double.lance" \
+    --init quentinll/lewm-cube --arm lewm --epochs 1 --max-steps 5 \
+    --batch 8 --workers 2 --out "$SMOKE_DIR/lewm"
+  python -m leom.encode --task cube-double \
+    --dataset "$SMOKE_DIR/ogb_cube_double.lance" \
+    --lewm "$SMOKE_DIR/lewm" --out "$SMOKE_DIR/latents.pt"
+  python -m leom.train_heads --task cube-double --lewm "$SMOKE_DIR/lewm" \
+    --latents "$SMOKE_DIR/latents.pt" --ctrl-kind flow \
+    --steps 20 --out "$SMOKE_DIR/heads.pt"
+  python -m leom.evaluate --task cube-double \
+    --dataset "$SMOKE_DIR/ogb_cube_double.lance" \
+    --lewm "$SMOKE_DIR/lewm" --latents "$SMOKE_DIR/latents.pt" \
+    --heads "$SMOKE_DIR/heads.pt" --method pi \
+    --goal-offset 20 --budget 40 --num-eval 2 --eval-split val \
+    --no-fallback --tag "cd_smoke_s${SEED}"
+  ;;
+
+cd_collect)
+  python -m leom.collect_cube_double --episodes "${CD_EPISODES:-5000}" \
+    --max-episode-steps "${CD_MAX_STEPS:-200}" --num-envs "${CD_NUM_ENVS:-16}" \
+    --policy-type markov_oracle --action-noise 0.1 --seed "$SEED"
+  ;;
+
+cd_lewm)
+  python -m leom.train_lowlevel --task cube-double \
+    --init quentinll/lewm-cube --arm lewm \
+    --epochs "${CD_LEWM_EPOCHS:-10}" --batch 128 --workers 6 \
+    --seed "$SEED" --out "runs/cube_double/lewm_s${SEED}"
+  ;;
+
+cd_encode)
+  python -m leom.encode --task cube-double \
+    --lewm "runs/cube_double/lewm_s${SEED}" \
+    --out "latents/cube_double.pt"
   ;;
 
 *)
