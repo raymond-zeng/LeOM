@@ -53,7 +53,8 @@ class ChunkedLanceWriter:
     def write_episodes(self, episodes) -> None:
         buf = []
         for ep in episodes:
-            buf.append(ep)
+            # Match ogb_cube_single.lance schema (e.g. privileged/block_0_pos -> privileged_block_0_pos)
+            buf.append({k.replace('/', '_'): v for k, v in ep.items()})
             if len(buf) >= self._chunk_size:
                 self._inner.write_episodes(buf)
                 buf.clear()
