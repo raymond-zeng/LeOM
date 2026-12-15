@@ -51,7 +51,7 @@ def collect(
         shutil.rmtree(out)
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    stage = out.parent / f'.{out.name}.tmp'
+    stage = out.parent / f'.{out.stem}.tmp.lance'
     if stage.exists():
         shutil.rmtree(stage)
 
