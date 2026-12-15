@@ -28,6 +28,40 @@ REQUIRED_COLS = (
 )
 
 
+class ChunkedLanceWriter:
+    """Materialize episodes on the main thread in chunks before handing to LanceWriter.
+
+    LanceDB consumes RecordBatchReader generators on its background asyncio thread,
+    which breaks MuJoCo EGL contexts created on the main thread (EGL_BAD_ACCESS on
+    env.reset()). Collecting a list of episodes on the main thread first keeps all
+    env/EGL calls on one thread while bounding RAM to `chunk_size` episodes.
+    """
+
+    def __init__(self, path: Path, chunk_size: int = 64):
+        from stable_worldmodel.data.format import get_format
+
+        self._inner = get_format('lance').open_writer(str(path))
+        self._chunk_size = max(1, int(chunk_size))
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._inner.__exit__(exc_type, exc, tb)
+
+    def write_episodes(self, episodes) -> None:
+        buf = []
+        for ep in episodes:
+            buf.append(ep)
+            if len(buf) >= self._chunk_size:
+                self._inner.write_episodes(buf)
+                buf.clear()
+        if buf:
+            self._inner.write_episodes(buf)
+            buf.clear()
+
+
 def collect(
     out: Path,
     episodes: int = 5000,
@@ -38,6 +72,7 @@ def collect(
     p_random_action: float = 0.0,
     seed: int = 0,
     overwrite: bool = False,
+    chunk_size: int = 64,
 ) -> Path:
     import stable_worldmodel as swm
     from stable_worldmodel.envs.ogbench.expert_policy import ExpertPolicy
@@ -83,10 +118,9 @@ def collect(
     )
     world.set_policy(policy)
     world.collect(
-        path=str(stage),
+        writer=ChunkedLanceWriter(stage, chunk_size=chunk_size),
         episodes=episodes,
         seed=seed,
-        format='lance',
         progress=True,
     )
     stage.rename(out)
