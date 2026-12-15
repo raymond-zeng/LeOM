@@ -605,6 +605,13 @@ track1_pusht_150)
       --odom "$PUSHT_ODOM" --finish-check model \
       --tag "track1_odom_tree_sm2_nogate_off150_s${SEED}"
   fi
+  if [ "$SUBSTAGE" = "all" ] || [ "$SUBSTAGE" = "ens4_odom_tree_sm2" ]; then
+    python -m leom.evaluate "${COMMON[@]}" --option "$PUSHT_OPT_ENS4" \
+      --search beam --beam-root 128 --n-hops 4 --beam-k-strat \
+      --beam-tree-fanout 64,4,3,3 --beam-softmin 2.0 --w-unc 0.0 --p-lcb 0.0 \
+      --odom "$PUSHT_ODOM" --finish-check model \
+      --tag "track1_ens4_odom_tree_sm2_wu0_lcb0_nogate_off150_s${SEED}"
+  fi
   ;;
 
 track2_cross_pusht)
