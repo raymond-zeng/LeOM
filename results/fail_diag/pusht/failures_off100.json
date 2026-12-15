@@ -1,0 +1,136 @@
+{
+ "n_episodes": 1000,
+ "runs": {
+  "hier_ctl_fail_fm_hilbert_landing_nofb_off100_p1_s0_s0": {
+   "success": 0.64,
+   "classes": {
+    "near_miss": 0.2222222222222222,
+    "no_progress": 0.05555555555555555,
+    "drifted": 0.38055555555555554,
+    "stalled": 0.18333333333333332,
+    "improving": 0.15833333333333333
+   },
+   "classes_never": {
+    "near_miss": 0.135,
+    "no_progress": 0.07,
+    "drifted": 0.395,
+    "stalled": 0.22,
+    "improving": 0.18
+   },
+   "classes_sometimes": {
+    "near_miss": 0.33125,
+    "no_progress": 0.0375,
+    "drifted": 0.3625,
+    "stalled": 0.1375,
+    "improving": 0.13125
+   },
+   "near_miss": {
+    "binding_position": 0.975,
+    "agent_px": 18.721923445165157,
+    "block_px": 13.963120184838772,
+    "angle_deg": 8.058920452743768
+   },
+   "failures": {
+    "start_ratio": 12.526533752017551,
+    "closest_ratio": 3.4229203773869408,
+    "end_ratio": 6.0688346279992,
+    "closest_q": [
+     1.261795461177826,
+     1.584192156791687,
+     2.458355188369751,
+     4.555981278419495,
+     6.756886148452761
+    ],
+    "latent_arrived": 0.5527777777777778,
+    "agent_px_at_closest": 51.20770343045394,
+    "block_px_at_closest": 35.33555572546191,
+    "angle_deg_at_closest": 23.771474449678013
+   },
+   "hops": {
+    "blocks": {
+     "solved": 20.315625,
+     "failed": 40.0,
+     "never": 40.0
+    },
+    "hops": {
+     "solved": 8.8796875,
+     "failed": 22.016666666666666,
+     "never": 24.255
+    },
+    "blocks_per_hop": {
+     "solved": 2.4889411961888825,
+     "failed": 2.379781769849519,
+     "never": 2.0847187849207587
+    },
+    "timeout_rate": {
+     "solved": 0.02591014790338182,
+     "failed": 0.12338662419878314,
+     "never": 0.09971449896002518
+    },
+    "retreating_cmds": {
+     "solved": 0.3189421359914064,
+     "failed": 0.4553426125368229,
+     "never": 0.46333812506282335
+    },
+    "cmd_not_ahead": {
+     "solved": 0.1728879930205137,
+     "failed": 0.1597222222222222,
+     "never": 0.15825
+    },
+    "pred_p": {
+     "solved": 0.9985793828964233,
+     "failed": 0.9977217316627502
+    }
+   }
+  }
+ },
+ "oracle": {
+  "oracle_ctl_fail_oracle_k2_off100_s0_s0": {
+   "success": 0.612,
+   "on_never": 0.21,
+   "on_sometimes": 0.6085714285714285,
+   "on_always": 0.7933333333333333,
+   "classes": {
+    "near_miss": 0.21649484536082475,
+    "no_progress": 0.04639175257731959,
+    "drifted": 0.29896907216494845,
+    "stalled": 0.32216494845360827,
+    "improving": 0.11597938144329897
+   }
+  },
+  "oracle_ctl_fail_oracle_k5_off100_s0_s0": {
+   "success": 0.586,
+   "on_never": 0.175,
+   "on_sometimes": 0.5714285714285714,
+   "on_always": 0.78,
+   "classes": {
+    "near_miss": 0.21739130434782608,
+    "no_progress": 0.06521739130434782,
+    "drifted": 0.2608695652173913,
+    "stalled": 0.38164251207729466,
+    "improving": 0.0748792270531401
+   }
+  }
+ },
+ "across_runs": {
+  "success": {
+   "hier_ctl_fail_fm_hilbert_landing_nofb_off100_p1_s0_s0": 0.64,
+   "hier_ctl_om_fm_hilbert_landing_fb_off100_s0_s0": 0.646,
+   "hier_ctl_om_fm_hilbert_landing_nofb_off100_s0_s0": 0.633
+  },
+  "pair_disagreement": [
+   0.236,
+   0.251,
+   0.213
+  ],
+  "solve_count_hist": {
+   "0": 200,
+   "1": 131,
+   "2": 219,
+   "3": 450
+  },
+  "never": 0.2,
+  "always": 0.45,
+  "any": 0.8
+ }
+}
