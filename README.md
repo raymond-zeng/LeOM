@@ -152,6 +152,10 @@ imagined check before they run. On real tasks the same overconfidence shows up
 as `sim_ece` (`evaluate --method hops`, calibration against simulator resets) and
 `real_ece` (executed hops) being much worse than the imagined-hop ECE.
 
+## Results
+
+* **[`results/README.md`](results/README.md)** — Canonical guide across all 25 `results/` directories (`pillars/`, `paper_controls/`, `lewam/` & `lewam_cmp/`, `om_ablation/`, `smdp_controls/`, `flow_subgoal_ice/`, `audit_1000/`), protocol caveats (`step1` fallback fix, `dH` scale, `budget=H` vs `2H`, `cross_episode`), episode-clustered statistics ([`results/paper_controls/stats_summary.json`](results/paper_controls/stats_summary.json)), and exported failure-trace diagnostics ([`results/paper_controls/pusht/diag/`](results/paper_controls/pusht/diag), [`results/fail_diag/pusht/`](results/fail_diag/pusht)).
+
 ## Not implemented here
 
 * **External baselines:** Metro-WM, Dual-WM, H-JEPA, VQ-WM, LeWAM, HWM, FlexiWorld,

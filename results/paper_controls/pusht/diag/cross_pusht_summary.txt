@@ -1,0 +1,124 @@
+== 500 episodes, 6 runs of the hierarchy
+   22.6%  hier_track2_cross_pusht_funnel_ens4_reach_odom_b300_s0_s0
+   35.2%  hier_track2_cross_pusht_headcem_tree_ens4_reach_odom_b300_s0_s0
+   25.4%  hier_track2_cross_pusht_learned_odom_nogate_b300_s0_s0
+    4.6%  hier_track2_cross_pusht_tree_sm2_ens4_reach_commit_pdir0p8_odom_r20_b300_s0_s0
+   25.4%  hier_track2_cross_pusht_tree_sm2_ens4_reach_odom_b300_s0_s0
+   25.0%  hier_track2_cross_pusht_tree_sm2_odom_nogate_b300_s0_s0
+  pairs of runs disagree on 18.4% of episodes (range 9.6-31.8)
+  runs solving each episode: {0: 272, 1: 70, 2: 32, 3: 24, 4: 37, 5: 53, 6: 12}
+  never solved 54.4%, always 2.4%, by at least one 45.6%, mean single run 23.0%
+
+== hier_track2_cross_pusht_funnel_ens4_reach_odom_b300_s0_s0: 22.6% solved, 387 failures
+  class        of failures  never-solved  sometimes   closest approach (x threshold), where
+  near_miss           7.0%          2.2%      18.3%   rmin  1.23  at  49% of the episode, end  2.77
+  no_progress        16.0%         19.1%       8.7%   rmin  8.92  at  19% of the episode, end 13.42
+  drifted            41.1%         41.2%      40.9%   rmin  4.81  at  39% of the episode, end 10.60
+  stalled            24.0%         27.2%      16.5%   rmin  6.91  at  48% of the episode, end  8.70
+  improving          11.9%         10.3%      15.7%   rmin  5.42  at  83% of the episode, end  6.15
+  near misses: position binds in 93%; at closest approach agent 6.3px, block 23.0px, angle 9.8 deg (thresholds: 20px joint, 20 deg)
+  all failures: ratio start 12.35 -> closest 5.79 -> end 9.52; closest quantiles 10/25/50/75/90% [1.88, 3.16, 5.27, 7.67, 10.09]
+  at closest approach: agent 72.3px, block 77.9px, angle 56.6 deg; latent within eps of the goal at some block in 10.1% of failures
+  hop behaviour            solved   failed    never
+  blocks                   22.805   60.000   60.000
+  hops                      9.177   41.899   43.022
+  blocks_per_hop            2.855    1.642    1.540
+  timeout_rate              0.062    0.061    0.049
+  retreating_cmds           0.380    0.495    0.497
+  cmd_not_ahead             0.126    0.305    0.332
+  pred_p                    0.973    0.983
+
+== hier_track2_cross_pusht_headcem_tree_ens4_reach_odom_b300_s0_s0: 35.2% solved, 324 failures
+  class        of failures  never-solved  sometimes   closest approach (x threshold), where
+  near_miss          13.3%         10.3%      28.8%   rmin  1.25  at  61% of the episode, end  2.11
+  no_progress        10.5%         10.7%       9.6%   rmin  9.25  at  17% of the episode, end 24.98
+  drifted            31.8%         31.2%      34.6%   rmin  4.36  at  44% of the episode, end 17.79
+  stalled            26.5%         28.7%      15.4%   rmin  5.27  at  52% of the episode, end  6.45
+  improving          17.9%         19.1%      11.5%   rmin  4.50  at  72% of the episode, end  5.14
+  near misses: position binds in 88%; at closest approach agent 7.5px, block 22.1px, angle 10.7 deg (thresholds: 20px joint, 20 deg)
+  all failures: ratio start 12.78 -> closest 4.72 -> end 11.19; closest quantiles 10/25/50/75/90% [1.4, 1.94, 3.97, 6.29, 8.8]
+  at closest approach: agent 56.2px, block 61.9px, angle 53.8 deg; latent within eps of the goal at some block in 28.7% of failures
+  hop behaviour            solved   failed    never
+  blocks                   19.784   60.000   60.000
+  hops                     12.114   52.275   53.669
+  blocks_per_hop            1.876    1.221    1.150
+  timeout_rate              0.037    0.018    0.011
+  retreating_cmds           0.314    0.487    0.487
+  cmd_not_ahead             0.097    0.138    0.140
+  pred_p                    0.969    0.984
+
+== hier_track2_cross_pusht_learned_odom_nogate_b300_s0_s0: 25.4% solved, 373 failures
+  class        of failures  never-solved  sometimes   closest approach (x threshold), where
+  near_miss           6.2%          4.0%      11.9%   rmin  1.20  at  59% of the episode, end  2.39
+  no_progress        14.5%         16.2%       9.9%   rmin  9.12  at  23% of the episode, end 12.42
+  drifted            36.5%         35.7%      38.6%   rmin  4.49  at  42% of the episode, end  9.65
+  stalled            24.9%         27.6%      17.8%   rmin  6.36  at  51% of the episode, end  7.64
+  improving          18.0%         16.5%      21.8%   rmin  4.98  at  69% of the episode, end  5.88
+  near misses: position binds in 91%; at closest approach agent 6.0px, block 22.5px, angle 10.6 deg (thresholds: 20px joint, 20 deg)
+  all failures: ratio start 12.43 -> closest 5.51 -> end 8.43; closest quantiles 10/25/50/75/90% [1.79, 2.93, 4.95, 7.18, 9.4]
+  at closest approach: agent 69.3px, block 72.8px, angle 55.6 deg; latent within eps of the goal at some block in 9.7% of failures
+  hop behaviour            solved   failed    never
+  blocks                   24.157   60.000   60.000
+  hops                      9.693   35.091   36.897
+  blocks_per_hop            2.559    2.101    1.902
+  timeout_rate              0.066    0.117    0.092
+  retreating_cmds           0.329    0.484    0.490
+  cmd_not_ahead             0.096    0.090    0.089
+  pred_p                    0.994    0.993
+
+== hier_track2_cross_pusht_tree_sm2_ens4_reach_commit_pdir0p8_odom_r20_b300_s0_s0: 4.6% solved, 477 failures
+  class        of failures  never-solved  sometimes   closest approach (x threshold), where
+  near_miss           4.6%          1.5%       8.8%   rmin  1.26  at  62% of the episode, end  2.26
+  no_progress        14.7%         16.9%      11.7%   rmin  8.40  at  25% of the episode, end 11.93
+  drifted            22.4%         22.4%      22.4%   rmin  5.13  at  29% of the episode, end 17.51
+  stalled            45.7%         47.8%      42.9%   rmin  5.95  at  34% of the episode, end  6.75
+  improving          12.6%         11.4%      14.1%   rmin  4.77  at  55% of the episode, end  5.42
+  near misses: position binds in 73%; at closest approach agent 4.7px, block 22.4px, angle 13.8 deg (thresholds: 20px joint, 20 deg)
+  all failures: ratio start 12.15 -> closest 5.76 -> end 9.55; closest quantiles 10/25/50/75/90% [2.07, 3.28, 5.39, 7.42, 9.74]
+  at closest approach: agent 27.9px, block 99.7px, angle 66.0 deg; latent within eps of the goal at some block in 2.5% of failures
+  hop behaviour            solved   failed    never
+  blocks                   15.217   60.000   60.000
+  hops                      5.739   19.864   23.640
+  blocks_per_hop            2.882    4.280    3.542
+  timeout_rate              0.210    0.439    0.327
+  retreating_cmds           0.272    0.468    0.464
+  cmd_not_ahead             0.065    0.212    0.188
+  pred_p                    0.954    0.942
+
+== hier_track2_cross_pusht_tree_sm2_ens4_reach_odom_b300_s0_s0: 25.4% solved, 373 failures
+  class        of failures  never-solved  sometimes   closest approach (x threshold), where
+  near_miss           6.4%          2.6%      16.8%   rmin  1.26  at  55% of the episode, end  2.89
+  no_progress        14.2%         16.5%       7.9%   rmin  9.13  at  21% of the episode, end 13.18
+  drifted            34.3%         34.9%      32.7%   rmin  4.18  at  42% of the episode, end  8.89
+  stalled            26.3%         28.3%      20.8%   rmin  6.20  at  47% of the episode, end  7.58
+  improving          18.8%         17.6%      21.8%   rmin  5.64  at  64% of the episode, end  6.55
+  near misses: position binds in 83%; at closest approach agent 8.0px, block 21.0px, angle 12.7 deg (thresholds: 20px joint, 20 deg)
+  all failures: ratio start 12.49 -> closest 5.50 -> end 8.33; closest quantiles 10/25/50/75/90% [1.77, 2.78, 4.9, 7.44, 9.36]
+  at closest approach: agent 70.2px, block 71.4px, angle 57.0 deg; latent within eps of the goal at some block in 11.3% of failures
+  hop behaviour            solved   failed    never
+  blocks                   23.874   60.000   60.000
+  hops                     10.543   46.507   48.033
+  blocks_per_hop            2.625    1.432    1.335
+  timeout_rate              0.066    0.038    0.029
+  retreating_cmds           0.337    0.490    0.492
+  cmd_not_ahead             0.077    0.130    0.135
+  pred_p                    0.969    0.980
+
+== hier_track2_cross_pusht_tree_sm2_odom_nogate_b300_s0_s0: 25.0% solved, 375 failures
+  class        of failures  never-solved  sometimes   closest approach (x threshold), where
+  near_miss           6.7%          3.7%      14.6%   rmin  1.28  at  57% of the episode, end  2.84
+  no_progress        14.4%         17.3%       6.8%   rmin  9.35  at  19% of the episode, end 13.80
+  drifted            35.5%         33.5%      40.8%   rmin  4.54  at  42% of the episode, end 11.07
+  stalled            28.3%         30.1%      23.3%   rmin  6.11  at  49% of the episode, end  7.35
+  improving          15.2%         15.4%      14.6%   rmin  5.50  at  77% of the episode, end  6.05
+  near misses: position binds in 92%; at closest approach agent 6.2px, block 23.8px, angle 9.0 deg (thresholds: 20px joint, 20 deg)
+  all failures: ratio start 12.45 -> closest 5.60 -> end 9.10; closest quantiles 10/25/50/75/90% [1.78, 2.84, 5.01, 7.23, 9.67]
+  at closest approach: agent 67.4px, block 75.2px, angle 57.8 deg; latent within eps of the goal at some block in 10.7% of failures
+  hop behaviour            solved   failed    never
+  blocks                   22.888   60.000   60.000
+  hops                      9.184   35.501   37.893
+  blocks_per_hop            2.695    2.098    1.860
+  timeout_rate              0.074    0.119    0.092
+  retreating_cmds           0.283    0.480    0.483
+  cmd_not_ahead             0.088    0.088    0.083
+  pred_p                    0.996    0.993

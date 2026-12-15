@@ -1,0 +1,537 @@
+{
+ "n_episodes": 500,
+ "runs": {
+  "hier_track2_cross_pusht_funnel_ens4_reach_odom_b300_s0_s0": {
+   "success": 0.226,
+   "classes": {
+    "near_miss": 0.06976744186046512,
+    "no_progress": 0.16020671834625322,
+    "drifted": 0.4108527131782946,
+    "stalled": 0.24031007751937986,
+    "improving": 0.11886304909560723
+   },
+   "classes_never": {
+    "near_miss": 0.022058823529411766,
+    "no_progress": 0.19117647058823528,
+    "drifted": 0.4117647058823529,
+    "stalled": 0.27205882352941174,
+    "improving": 0.10294117647058823
+   },
+   "classes_sometimes": {
+    "near_miss": 0.1826086956521739,
+    "no_progress": 0.08695652173913043,
+    "drifted": 0.40869565217391307,
+    "stalled": 0.16521739130434782,
+    "improving": 0.1565217391304348
+   },
+   "near_miss": {
+    "binding_position": 0.9259259259259259,
+    "agent_px": 6.262357806717908,
+    "block_px": 22.994339695683234,
+    "angle_deg": 9.809370676676432
+   },
+   "failures": {
+    "start_ratio": 12.347139711835895,
+    "closest_ratio": 5.794475873003326,
+    "end_ratio": 9.520778221369406,
+    "closest_q": [
+     1.877657127380371,
+     3.1600648164749146,
+     5.267489433288574,
+     7.667515993118286,
+     10.087785148620606
+    ],
+    "latent_arrived": 0.10077519379844961,
+    "agent_px_at_closest": 72.32207182500251,
+    "block_px_at_closest": 77.8833019733429,
+    "angle_deg_at_closest": 56.578587837844545
+   },
+   "hops": {
+    "blocks": {
+     "solved": 22.805309734513273,
+     "failed": 60.0,
+     "never": 60.0
+    },
+    "hops": {
+     "solved": 9.176991150442477,
+     "failed": 41.89922480620155,
+     "never": 43.02205882352941
+    },
+    "blocks_per_hop": {
+     "solved": 2.8554888540932946,
+     "failed": 1.6415476546332746,
+     "never": 1.5403895588708219
+    },
+    "timeout_rate": {
+     "solved": 0.0618216190081485,
+     "failed": 0.060739556854906306,
+     "never": 0.04880767483113275
+    },
+    "retreating_cmds": {
+     "solved": 0.3801781685545883,
+     "failed": 0.4948907944655835,
+     "never": 0.4974884566721662
+    },
+    "cmd_not_ahead": {
+     "solved": 0.12553895192863784,
+     "failed": 0.3054694229112833,
+     "never": 0.33229166666666665
+    },
+    "pred_p": {
+     "solved": 0.9734952449798584,
+     "failed": 0.982983410358429
+    }
+   }
+  },
+  "hier_track2_cross_pusht_headcem_tree_ens4_reach_odom_b300_s0_s0": {
+   "success": 0.352,
+   "classes": {
+    "near_miss": 0.13271604938271606,
+    "no_progress": 0.10493827160493827,
+    "drifted": 0.31790123456790126,
+    "stalled": 0.2654320987654321,
+    "improving": 0.17901234567901234
+   },
+   "classes_never": {
+    "near_miss": 0.10294117647058823,
+    "no_progress": 0.10661764705882353,
+    "drifted": 0.3125,
+    "stalled": 0.2867647058823529,
+    "improving": 0.19117647058823528
+   },
+   "classes_sometimes": {
+    "near_miss": 0.28846153846153844,
+    "no_progress": 0.09615384615384616,
+    "drifted": 0.34615384615384615,
+    "stalled": 0.15384615384615385,
+    "improving": 0.11538461538461539
+   },
+   "near_miss": {
+    "binding_position": 0.8837209302325582,
+    "agent_px": 7.520971099304599,
+    "block_px": 22.12906551361084,
+    "angle_deg": 10.670219804485177
+   },
+   "failures": {
+    "start_ratio": 12.780115927811023,
+    "closest_ratio": 4.724559195247697,
+    "end_ratio": 11.18847194314003,
+    "closest_q": [
+     1.3982278466224671,
+     1.9397797584533691,
+     3.970535635948181,
+     6.288247466087341,
+     8.7964280128479
+    ],
+    "latent_arrived": 0.28703703703703703,
+    "agent_px_at_closest": 56.15853324118588,
+    "block_px_at_closest": 61.86120209061069,
+    "angle_deg_at_closest": 53.81984911645176
+   },
+   "hops": {
+    "blocks": {
+     "solved": 19.78409090909091,
+     "failed": 60.0,
+     "never": 60.0
+    },
+    "hops": {
+     "solved": 12.113636363636363,
+     "failed": 52.27469135802469,
+     "never": 53.669117647058826
+    },
+    "blocks_per_hop": {
+     "solved": 1.8758050891258014,
+     "failed": 1.2208381830745296,
+     "never": 1.1498166258248126
+    },
+    "timeout_rate": {
+     "solved": 0.03676111857339619,
+     "failed": 0.018146319850449576,
+     "never": 0.011111495624765063
+    },
+    "retreating_cmds": {
+     "solved": 0.3137290323986197,
+     "failed": 0.487141504779551,
+     "never": 0.486856899739794
+    },
+    "cmd_not_ahead": {
+     "solved": 0.09661497867054815,
+     "failed": 0.13822016460905348,
+     "never": 0.13970588235294118
+    },
+    "pred_p": {
+     "solved": 0.9686427116394043,
+     "failed": 0.9844553470611572
+    }
+   }
+  },
+  "hier_track2_cross_pusht_learned_odom_nogate_b300_s0_s0": {
+   "success": 0.254,
+   "classes": {
+    "near_miss": 0.06166219839142091,
+    "no_progress": 0.1447721179624665,
+    "drifted": 0.3646112600536193,
+    "stalled": 0.24932975871313673,
+    "improving": 0.17962466487935658
+   },
+   "classes_never": {
+    "near_miss": 0.04044117647058824,
+    "no_progress": 0.16176470588235295,
+    "drifted": 0.35661764705882354,
+    "stalled": 0.2757352941176471,
+    "improving": 0.16544117647058823
+   },
+   "classes_sometimes": {
+    "near_miss": 0.1188118811881188,
+    "no_progress": 0.09900990099009901,
+    "drifted": 0.38613861386138615,
+    "stalled": 0.1782178217821782,
+    "improving": 0.21782178217821782
+   },
+   "near_miss": {
+    "binding_position": 0.9130434782608695,
+    "agent_px": 6.047778812115607,
+    "block_px": 22.450379827748176,
+    "angle_deg": 10.598950749415014
+   },
+   "failures": {
+    "start_ratio": 12.434533331093775,
+    "closest_ratio": 5.511250725700133,
+    "end_ratio": 8.425145531467713,
+    "closest_q": [
+     1.7874128818511965,
+     2.9275593757629395,
+     4.950528144836426,
+     7.184856414794922,
+     9.404227638244633
+    ],
+    "latent_arrived": 0.09651474530831099,
+    "agent_px_at_closest": 69.27271566208422,
+    "block_px_at_closest": 72.83379106547174,
+    "angle_deg_at_closest": 55.57460381677337
+   },
+   "hops": {
+    "blocks": {
+     "solved": 24.15748031496063,
+     "failed": 60.0,
+     "never": 60.0
+    },
+    "hops": {
+     "solved": 9.692913385826772,
+     "failed": 35.0911528150134,
+     "never": 36.89705882352941
+    },
+    "blocks_per_hop": {
+     "solved": 2.558757217262405,
+     "failed": 2.1010829157744815,
+     "never": 1.902320373704391
+    },
+    "timeout_rate": {
+     "solved": 0.06554052941964655,
+     "failed": 0.11652650061880425,
+     "never": 0.09193023348712856
+    },
+    "retreating_cmds": {
+     "solved": 0.32915110415899895,
+     "failed": 0.4840651799314686,
+     "never": 0.4897556019693746
+    },
+    "cmd_not_ahead": {
+     "solved": 0.09647393663188591,
+     "failed": 0.09012511170688116,
+     "never": 0.08854166666666666
+    },
+    "pred_p": {
+     "solved": 0.993862509727478,
+     "failed": 0.9929410219192505
+    }
+   }
+  },
+  "hier_track2_cross_pusht_tree_sm2_ens4_reach_commit_pdir0p8_odom_r20_b300_s0_s0": {
+   "success": 0.046,
+   "classes": {
+    "near_miss": 0.04612159329140461,
+    "no_progress": 0.14675052410901468,
+    "drifted": 0.22431865828092243,
+    "stalled": 0.4570230607966457,
+    "improving": 0.12578616352201258
+   },
+   "classes_never": {
+    "near_miss": 0.014705882352941176,
+    "no_progress": 0.16911764705882354,
+    "drifted": 0.22426470588235295,
+    "stalled": 0.47794117647058826,
+    "improving": 0.11397058823529412
+   },
+   "classes_sometimes": {
+    "near_miss": 0.08780487804878048,
+    "no_progress": 0.11707317073170732,
+    "drifted": 0.22439024390243903,
+    "stalled": 0.4292682926829268,
+    "improving": 0.14146341463414633
+   },
+   "near_miss": {
+    "binding_position": 0.7272727272727273,
+    "agent_px": 4.696713468567892,
+    "block_px": 22.39697924527255,
+    "angle_deg": 13.772589897567576
+   },
+   "failures": {
+    "start_ratio": 12.151595822170346,
+    "closest_ratio": 5.758726559095162,
+    "end_ratio": 9.549150055059597,
+    "closest_q": [
+     2.0730989933013917,
+     3.277897596359253,
+     5.393799781799316,
+     7.4151716232299805,
+     9.736756896972658
+    ],
+    "latent_arrived": 0.025157232704402517,
+    "agent_px_at_closest": 27.936175586886126,
+    "block_px_at_closest": 99.68976405456631,
+    "angle_deg_at_closest": 65.9607654699519
+   },
+   "hops": {
+    "blocks": {
+     "solved": 15.217391304347826,
+     "failed": 60.0,
+     "never": 60.0
+    },
+    "hops": {
+     "solved": 5.739130434782608,
+     "failed": 19.863731656184488,
+     "never": 23.639705882352942
+    },
+    "blocks_per_hop": {
+     "solved": 2.882399626517274,
+     "failed": 4.279940522364561,
+     "never": 3.5415954369807445
+    },
+    "timeout_rate": {
+     "solved": 0.21018518518518517,
+     "failed": 0.43866529563935436,
+     "never": 0.32703700453305523
+    },
+    "retreating_cmds": {
+     "solved": 0.27175925925925926,
+     "failed": 0.46836531700344997,
+     "never": 0.46425057174381223
+    },
+    "cmd_not_ahead": {
+     "solved": 0.06495418989451542,
+     "failed": 0.2116701607267645,
+     "never": 0.18762254901960784
+    },
+    "pred_p": {
+     "solved": 0.9539242386817932,
+     "failed": 0.9418244361877441
+    }
+   }
+  },
+  "hier_track2_cross_pusht_tree_sm2_ens4_reach_odom_b300_s0_s0": {
+   "success": 0.254,
+   "classes": {
+    "near_miss": 0.064343163538874,
+    "no_progress": 0.14209115281501342,
+    "drifted": 0.34316353887399464,
+    "stalled": 0.26273458445040215,
+    "improving": 0.1876675603217158
+   },
+   "classes_never": {
+    "near_miss": 0.025735294117647058,
+    "no_progress": 0.16544117647058823,
+    "drifted": 0.3492647058823529,
+    "stalled": 0.28308823529411764,
+    "improving": 0.17647058823529413
+   },
+   "classes_sometimes": {
+    "near_miss": 0.16831683168316833,
+    "no_progress": 0.07920792079207921,
+    "drifted": 0.32673267326732675,
+    "stalled": 0.2079207920792079,
+    "improving": 0.21782178217821782
+   },
+   "near_miss": {
+    "binding_position": 0.8333333333333334,
+    "agent_px": 8.020008571445942,
+    "block_px": 21.03749769926071,
+    "angle_deg": 12.665935785820087
+   },
+   "failures": {
+    "start_ratio": 12.489019025426767,
+    "closest_ratio": 5.497799216582372,
+    "end_ratio": 8.32664635098332,
+    "closest_q": [
+     1.7680715560913085,
+     2.782935857772827,
+     4.895055294036865,
+     7.436725616455078,
+     9.359235000610353
+    ],
+    "latent_arrived": 0.1126005361930295,
+    "agent_px_at_closest": 70.2010971740807,
+    "block_px_at_closest": 71.35718524871498,
+    "angle_deg_at_closest": 56.99268820154763
+   },
+   "hops": {
+    "blocks": {
+     "solved": 23.874015748031496,
+     "failed": 60.0,
+     "never": 60.0
+    },
+    "hops": {
+     "solved": 10.543307086614174,
+     "failed": 46.506702412868634,
+     "never": 48.033088235294116
+    },
+    "blocks_per_hop": {
+     "solved": 2.6250112757832103,
+     "failed": 1.4323129496592,
+     "never": 1.3353774709507737
+    },
+    "timeout_rate": {
+     "solved": 0.06634502839681868,
+     "failed": 0.03814725755042377,
+     "never": 0.02905782390599972
+    },
+    "retreating_cmds": {
+     "solved": 0.3369691526785335,
+     "failed": 0.48985277433312147,
+     "never": 0.4922533797146279
+    },
+    "cmd_not_ahead": {
+     "solved": 0.07655434792849283,
+     "failed": 0.13011617515638962,
+     "never": 0.13468137254901963
+    },
+    "pred_p": {
+     "solved": 0.9693021178245544,
+     "failed": 0.9802666902542114
+    }
+   }
+  },
+  "hier_track2_cross_pusht_tree_sm2_odom_nogate_b300_s0_s0": {
+   "success": 0.25,
+   "classes": {
+    "near_miss": 0.06666666666666667,
+    "no_progress": 0.144,
+    "drifted": 0.3546666666666667,
+    "stalled": 0.2826666666666667,
+    "improving": 0.152
+   },
+   "classes_never": {
+    "near_miss": 0.03676470588235294,
+    "no_progress": 0.17279411764705882,
+    "drifted": 0.33455882352941174,
+    "stalled": 0.3014705882352941,
+    "improving": 0.15441176470588236
+   },
+   "classes_sometimes": {
+    "near_miss": 0.14563106796116504,
+    "no_progress": 0.06796116504854369,
+    "drifted": 0.4077669902912621,
+    "stalled": 0.23300970873786409,
+    "improving": 0.14563106796116504
+   },
+   "near_miss": {
+    "binding_position": 0.92,
+    "agent_px": 6.240505028963089,
+    "block_px": 23.835653381347655,
+    "angle_deg": 8.997028414011002
+   },
+   "failures": {
+    "start_ratio": 12.451758319536845,
+    "closest_ratio": 5.602615656534831,
+    "end_ratio": 9.099210482597352,
+    "closest_q": [
+     1.7821376085281373,
+     2.836673140525818,
+     5.0102434158325195,
+     7.227761745452881,
+     9.673108100891122
+    ],
+    "latent_arrived": 0.10666666666666667,
+    "agent_px_at_closest": 67.41678820617993,
+    "block_px_at_closest": 75.2081213239034,
+    "angle_deg_at_closest": 57.76281103732189
+   },
+   "hops": {
+    "blocks": {
+     "solved": 22.888,
+     "failed": 60.0,
+     "never": 60.0
+    },
+    "hops": {
+     "solved": 9.184,
+     "failed": 35.501333333333335,
+     "never": 37.893382352941174
+    },
+    "blocks_per_hop": {
+     "solved": 2.6950613325272714,
+     "failed": 2.097897962795413,
+     "never": 1.8597511534473252
+    },
+    "timeout_rate": {
+     "solved": 0.07379269967967161,
+     "failed": 0.11895044115376086,
+     "never": 0.09151824606401464
+    },
+    "retreating_cmds": {
+     "solved": 0.282767402393634,
+     "failed": 0.4796367902250004,
+     "never": 0.4831600087272515
+    },
+    "cmd_not_ahead": {
+     "solved": 0.08824356748281927,
+     "failed": 0.08795555555555556,
+     "never": 0.08259803921568629
+    },
+    "pred_p": {
+     "solved": 0.9957365989685059,
+     "failed": 0.9926726818084717
+    }
+   }
+  }
+ },
+ "oracle": {},
+ "across_runs": {
+  "success": {
+   "hier_track2_cross_pusht_funnel_ens4_reach_odom_b300_s0_s0": 0.226,
+   "hier_track2_cross_pusht_headcem_tree_ens4_reach_odom_b300_s0_s0": 0.352,
+   "hier_track2_cross_pusht_learned_odom_nogate_b300_s0_s0": 0.254,
+   "hier_track2_cross_pusht_tree_sm2_ens4_reach_commit_pdir0p8_odom_r20_b300_s0_s0": 0.046,
+   "hier_track2_cross_pusht_tree_sm2_ens4_reach_odom_b300_s0_s0": 0.254,
+   "hier_track2_cross_pusht_tree_sm2_odom_nogate_b300_s0_s0": 0.25
+  },
+  "pair_disagreement": [
+   0.21,
+   0.096,
+   0.2,
+   0.132,
+   0.128,
+   0.206,
+   0.318,
+   0.198,
+   0.222,
+   0.224,
+   0.112,
+   0.124,
+   0.232,
+   0.228,
+   0.136
+  ],
+  "solve_count_hist": {
+   "0": 272,
+   "1": 70,
+   "2": 32,
+   "3": 24,
+   "4": 37,
+   "5": 53,
+   "6": 12
+  },
+  "never": 0.544,
+  "always": 0.024,
+  "any": 0.456
+ }
+}
