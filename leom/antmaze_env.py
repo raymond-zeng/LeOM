@@ -7,6 +7,7 @@ This thin subclass restores `init_value = 1` so live eval renders match official
 """
 
 from gymnasium.envs import registration
+from stable_worldmodel import spaces as swm_spaces
 from stable_worldmodel.envs.ogbench.maze_env import MazeEnv
 
 
@@ -14,9 +15,9 @@ class OGBAntMazeEnv(MazeEnv):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         if self.env._ob_type == 'pixels':
-            pe = self.variation_space['floor']['pixel_encoding']
-            pe.init_value = 1
-            pe.value = 1
+            self.variation_space['floor']['pixel_encoding'] = swm_spaces.Discrete(
+                n=2, init_value=1
+            )
 
 
 def register_antmaze():
