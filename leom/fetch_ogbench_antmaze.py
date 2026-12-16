@@ -85,11 +85,11 @@ def convert_npz_to_lance(
         for i, (s, e) in enumerate(slices):
             qp = np.ascontiguousarray(qpos[s:e])
             buf.append({
-                'pixels': np.ascontiguousarray(obs[s:e]),
-                'action': np.ascontiguousarray(act[s:e]),
-                'qpos': qp,
-                'qvel': np.ascontiguousarray(qvel[s:e]),
-                'pos_agent': np.ascontiguousarray(qp[:, :2]),
+                'pixels': list(np.ascontiguousarray(obs[s:e])),
+                'action': list(np.ascontiguousarray(act[s:e])),
+                'qpos': list(qp),
+                'qvel': list(np.ascontiguousarray(qvel[s:e])),
+                'pos_agent': list(np.ascontiguousarray(qp[:, :2])),
             })
             if len(buf) >= chunk_size:
                 writer.write_episodes(buf)
