@@ -95,9 +95,9 @@ TASKS = {
         'cem_iters': 10,  # LeWM's CEM: 30 on PushT, 10 elsewhere
     },
     'antmaze-medium': {
-        'env_name': 'swm/OGBMaze-v0',
+        'env_name': 'leom/OGBAntMaze-v0',
         'env_kwargs': {'loco_env_type': 'ant', 'maze_env_type': 'maze', 'maze_type': 'medium',
-                       'ob_type': 'pixels', 'width': 64, 'height': 64,
+                       'ob_type': 'pixels', 'width': 224, 'height': 224,
                        'terminate_at_goal': True, 'add_noise_to_goal': False},
         'dataset': 'ogb_visual_antmaze_medium.lance',
         'hf': None,

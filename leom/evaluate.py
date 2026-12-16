@@ -593,6 +593,9 @@ def main():
     policy = LatentPolicy(ll, agent, buf.action_mean, buf.action_std, dev, reset_kw,
                           args.action_noise, (int(displace[0]), displace[1]) if displace else None,
                           args.seed, finetune, trace=args.trace, finisher=finisher)
+    if task['env_name'] == 'leom/OGBAntMaze-v0':
+        from leom.antmaze_env import register_antmaze
+        register_antmaze()
     world = swm.World(task['env_name'], num_envs=args.num_eval, image_shape=(224, 224),
                       max_episode_steps=2 * args.budget, **task['env_kwargs'])
     policy.set_world(world)
