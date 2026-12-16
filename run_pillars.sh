@@ -276,6 +276,80 @@ cd_encode)
     --out "latents/cube_double.pt"
   ;;
 
+cd_heads_flow)
+  python -m leom.train_heads --task cube-double \
+    --lewm "runs/cube_double/lewm_s${SEED}" --latents "latents/cube_double.pt" \
+    --ctrl-kind flow --ctrl-depth 4 --ctrl-flow-steps 6 --ctrl-flow-temp 1.0 \
+    --near-k-prob 0.30 --steps 40000 --seed "$SEED" \
+    --out "runs/cube_double/heads_flow_pi_s${SEED}.pt"
+  ;;
+
+cd_subgoal_k16)
+  python -m leom.train_subgoal --task cube-double \
+    --latents "latents/cube_double.pt" --kind flow \
+    --k-max 16 --goal-max 40 --steps 40000 --seed "$SEED" \
+    --out "runs/cube_double/subgoal_fm_k16_s${SEED}.pt"
+  ;;
+
+cd_flow_om_T16)
+  python -m leom.train_option --task cube-double \
+    --lewm "runs/cube_double/lewm_s${SEED}" --latents "latents/cube_double.pt" \
+    --heads "runs/cube_double/heads_flow_pi_s${SEED}.pt" \
+    --subgoal "runs/cube_double/subgoal_fm_k16_s${SEED}.pt" \
+    --controller head --om-kind flow --om-flow-steps 6 --om-depth 3 \
+    --T-max 16 --chained-hops 40000 --chain-len 2 --om-chain-weight 0.5 \
+    --dH-loss smdp_td --dH-p-future 0.25 --plan-cost hilbert \
+    --rounds 2 --steps-per-round 6000 --seed "$SEED" \
+    --out "runs/cube_double/option_flow_om_T16_s${SEED}.pt"
+  ;;
+
+cd_eval_baselines)
+  CD_LEWM="runs/cube_double/lewm_s${SEED}"
+  CD_LAT="latents/cube_double.pt"
+  CD_HEADS="runs/cube_double/heads_flow_pi_s${SEED}.pt"
+  CD_SUB="runs/cube_double/subgoal_fm_k16_s${SEED}.pt"
+  for pair in "100:200" "150:250"; do
+    off="${pair%%:*}"; bud="${pair##*:}"
+    python -m leom.evaluate --task cube-double --lewm "$CD_LEWM" --latents "$CD_LAT" \
+      --heads "$CD_HEADS" --method pi --pi-samples 1 --no-fallback \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "cd_flow_pi_m1_off${off}_b${bud}_s${SEED}"
+    python -m leom.evaluate --task cube-double --lewm "$CD_LEWM" --latents "$CD_LAT" \
+      --heads "$CD_HEADS" --method proposer --subgoal "$CD_SUB" --pi-samples 1 --no-fallback \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "cd_proposer_k16_off${off}_b${bud}_s${SEED}"
+  done
+  ;;
+
+cd_eval_cem)
+  CD_LEWM="runs/cube_double/lewm_s${SEED}"
+  CD_LAT="latents/cube_double.pt"
+  for pair in "100:200" "150:250"; do
+    off="${pair%%:*}"; bud="${pair##*:}"
+    python -m leom.evaluate --task cube-double --lewm "$CD_LEWM" --latents "$CD_LAT" \
+      --method cem --cost l2 --no-fallback \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "cd_flat_cem_l2_off${off}_b${bud}_s${SEED}"
+  done
+  ;;
+
+cd_eval_hier)
+  CD_LEWM="runs/cube_double/lewm_s${SEED}"
+  CD_LAT="latents/cube_double.pt"
+  CD_HEADS="runs/cube_double/heads_flow_pi_s${SEED}.pt"
+  CD_SUB="runs/cube_double/subgoal_fm_k16_s${SEED}.pt"
+  CD_OPT="runs/cube_double/option_flow_om_T16_s${SEED}.pt"
+  for pair in "100:200" "150:250"; do
+    off="${pair%%:*}"; bud="${pair##*:}"
+    python -m leom.evaluate --task cube-double --lewm "$CD_LEWM" --latents "$CD_LAT" \
+      --heads "$CD_HEADS" --method hier --option "$CD_OPT" --cost hilbert \
+      --w-dist 4 --search learned --subgoal "$CD_SUB" --snap 0 --mix-bank 0.0 \
+      --pi-samples 1 --om-temp 0.0 --goal-snap --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "cd_hier_flow_om_T16_t0_gsnap_off${off}_b${bud}_s${SEED}"
+  done
+  ;;
+
 *)
   echo "Unknown stage: $STAGE" >&2
   exit 1

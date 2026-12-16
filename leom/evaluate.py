@@ -407,6 +407,8 @@ def main():
                     help='FlowActionHead best-of-M 1-step world-model selection (1: single sample, >1: model-selected)')
     ap.add_argument('--pi-select-radius', type=float, default=0.0,
                     help='if > 0, apply --pi-samples selection only when ||command - z|| < radius (0: always)')
+    ap.add_argument('--om-temp', type=float, default=None,
+                    help='override FlowOptionModel sampling temperature at eval time (e.g. 0.0 for deterministic mean flow)')
     ap.add_argument('--cem-horizon', type=int, default=5)
     ap.add_argument('--cem-samples', type=int, default=300)
     ap.add_argument('--cem-iters', type=int, help="default: the task's (LeWM: 30 on PushT, 10 elsewhere)")
@@ -456,6 +458,10 @@ def main():
     om = dH = ocfg = None
     if args.option:
         om, dH, ocfg = load_option(args.option, dev)
+        if args.om_temp is not None:
+            for m in getattr(om, 'members', [om]):
+                if hasattr(m, 'temp'):
+                    m.temp = args.om_temp
         heads['dH'] = dH
     needed_head = ('hilbert' if args.cost in ('hilbert', 'hilbert_linear')
                    else 'dH' if args.cost in ('dH', 'dH_linear') else args.cost)

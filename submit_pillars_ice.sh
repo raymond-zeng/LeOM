@@ -75,8 +75,18 @@ case "$EXP" in
     j2=$(sub cd-lewm --dependency=afterok:$j1 --cpus-per-task=6 --mem=64G --time=04:00:00 cd_lewm)
     sub cd-enc --dependency=afterok:$j2 --cpus-per-task=4 --mem=64G --time=02:00:00 cd_encode >/dev/null
     ;;
+  cd_train_eval)
+    echo "=== Cube-Double Encode -> Train (FlowActionHead, Subgoal k16, FlowOM T16) -> Eval ==="
+    j0=$(sub cd-enc   --cpus-per-task=4 --mem=64G --time=02:00:00 cd_encode)
+    j1=$(sub cd-head  --dependency=afterok:$j0 --time=02:00:00 cd_heads_flow)
+    j2=$(sub cd-sg16  --dependency=afterok:$j0 --time=02:00:00 cd_subgoal_k16)
+    j3=$(sub cd-fom   --dependency=afterok:$j1:$j2 --time=04:00:00 cd_flow_om_T16)
+    sub cd-ev-base --dependency=afterok:$j1:$j2 --time=02:00:00 cd_eval_baselines >/dev/null
+    sub cd-ev-cem  --dependency=afterok:$j0     --time=02:00:00 cd_eval_cem >/dev/null
+    sub cd-ev-hier --dependency=afterok:$j3     --time=02:00:00 cd_eval_hier >/dev/null
+    ;;
   *)
-    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_smoke, cd_prep)" >&2
+    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_smoke, cd_prep, cd_train_eval)" >&2
     exit 1
     ;;
 esac
