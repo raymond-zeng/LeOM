@@ -424,6 +424,150 @@ cd_lewm_idm)
     --seed "$SEED" --out "runs/cube_double/lewm_idm_s${SEED}"
   ;;
 
+# ===========================================================================
+# Visual AntMaze-Medium (OGBench official dataset -> LeWM -> Stage 2 -> Eval)
+# ===========================================================================
+am_smoke)
+  SMOKE_DIR="/tmp/leom_am_smoke_$$"
+  trap 'rm -rf "$SMOKE_DIR"' EXIT
+  python -m leom.fetch_ogbench_antmaze \
+    --dataset visual-antmaze-medium-navigate-v0-val \
+    --max-episodes 4 --out "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" --overwrite
+  python - "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" <<'PY'
+import sys, numpy as np, stable_worldmodel as swm
+from leom.tasks import TASKS
+
+ds = swm.data.LanceDataset(sys.argv[1])
+ep0 = ds.load_episode(0)
+t = TASKS['antmaze-medium']
+env = swm.World(t['env_name'], num_envs=1, image_shape=(64, 64), max_episode_steps=100, **t['env_kwargs'])
+env.reset()
+single = env.envs.envs[0]
+single.set_state(ep0['qpos'][0], ep0['qvel'][0])
+single.set_goal(goal_xy=ep0['pos_agent'][20])
+rendered = single.render()
+ds_px = np.asarray(ep0['pixels'][0])
+if ds_px.ndim == 3 and ds_px.shape[0] == 3:
+    ds_px = np.transpose(ds_px, (1, 2, 0))
+mae = np.abs(rendered.astype(np.float32) - ds_px.astype(np.float32)).mean()
+print(f'[am_smoke] render shape={rendered.shape} ds shape={ds_px.shape} MAE={mae:.2f}/255')
+PY
+  python -m leom.train_lowlevel --task antmaze-medium \
+    --dataset "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" \
+    --arm lewm --epochs 1 --max-steps 5 \
+    --batch 8 --workers 2 --out "$SMOKE_DIR/lewm"
+  python -m leom.encode --task antmaze-medium \
+    --dataset "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" \
+    --lewm "$SMOKE_DIR/lewm" --out "$SMOKE_DIR/latents.pt"
+  python -m leom.train_heads --task antmaze-medium --lewm "$SMOKE_DIR/lewm" \
+    --latents "$SMOKE_DIR/latents.pt" --ctrl-kind flow \
+    --steps 20 --out "$SMOKE_DIR/heads.pt"
+  python -m leom.evaluate --task antmaze-medium \
+    --dataset "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" \
+    --lewm "$SMOKE_DIR/lewm" --latents "$SMOKE_DIR/latents.pt" \
+    --heads "$SMOKE_DIR/heads.pt" --method pi \
+    --goal-offset 50 --budget 100 --num-eval 2 --eval-split val \
+    --no-fallback --tag "am_smoke_s${SEED}"
+  ;;
+
+am_fetch)
+  python -m leom.fetch_ogbench_antmaze --dataset visual-antmaze-medium-navigate-v0
+  ;;
+
+am_lewm)
+  python -m leom.train_lowlevel --task antmaze-medium \
+    --arm "${AM_LEWM_ARM:-lewm}" \
+    --epochs "${AM_LEWM_EPOCHS:-4}" --batch 128 --workers 6 \
+    --seed "$SEED" --out "runs/antmaze_medium/lewm_s${SEED}"
+  ;;
+
+am_encode)
+  python -m leom.encode --task antmaze-medium \
+    --lewm "runs/antmaze_medium/lewm_s${SEED}" \
+    --out "latents/antmaze_medium.pt"
+  ;;
+
+am_diagnose)
+  python -m leom.diagnose --task antmaze-medium \
+    --latents "latents/antmaze_medium.pt" \
+    --lewm "runs/antmaze_medium/lewm_s${SEED}" \
+    --seed "$SEED" --tag "_s${SEED}"
+  ;;
+
+am_heads_flow)
+  python -m leom.train_heads --task antmaze-medium \
+    --lewm "runs/antmaze_medium/lewm_s${SEED}" --latents "latents/antmaze_medium.pt" \
+    --ctrl-kind flow --ctrl-depth 4 --ctrl-flow-steps 6 --ctrl-flow-temp 1.0 \
+    --near-k-prob 0.30 --steps 40000 --seed "$SEED" \
+    --out "runs/antmaze_medium/heads_flow_pi_s${SEED}.pt"
+  ;;
+
+am_subgoal_k16)
+  python -m leom.train_subgoal --task antmaze-medium \
+    --latents "latents/antmaze_medium.pt" --kind flow \
+    --k-max 16 --goal-max 80 --steps 40000 --seed "$SEED" \
+    --out "runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt"
+  ;;
+
+am_flow_om_T16)
+  python -m leom.train_option --task antmaze-medium \
+    --lewm "runs/antmaze_medium/lewm_s${SEED}" --latents "latents/antmaze_medium.pt" \
+    --heads "runs/antmaze_medium/heads_flow_pi_s${SEED}.pt" \
+    --subgoal "runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt" \
+    --controller head --om-kind flow --om-flow-steps 6 --om-depth 3 \
+    --T-max 16 --chained-hops 40000 --chain-len 2 --om-chain-weight 0.5 \
+    --dH-loss smdp_td --dH-p-future 0.25 --plan-cost hilbert \
+    --rounds 2 --steps-per-round 6000 --seed "$SEED" \
+    --out "runs/antmaze_medium/option_flow_om_T16_s${SEED}.pt"
+  ;;
+
+am_eval_baselines)
+  AM_LEWM="runs/antmaze_medium/lewm_s${SEED}"
+  AM_LAT="latents/antmaze_medium.pt"
+  AM_HEADS="runs/antmaze_medium/heads_flow_pi_s${SEED}.pt"
+  AM_SUB="runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt"
+  for pair in "200:400" "400:600"; do
+    off="${pair%%:*}"; bud="${pair##*:}"
+    python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+      --heads "$AM_HEADS" --method pi --pi-samples 1 --no-fallback \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "am_flow_pi_m1_off${off}_b${bud}_s${SEED}"
+    python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+      --heads "$AM_HEADS" --method proposer --subgoal "$AM_SUB" --pi-samples 1 --no-fallback \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "am_proposer_k16_off${off}_b${bud}_s${SEED}"
+  done
+  ;;
+
+am_eval_cem)
+  AM_LEWM="runs/antmaze_medium/lewm_s${SEED}"
+  AM_LAT="latents/antmaze_medium.pt"
+  for pair in "200:400" "400:600"; do
+    off="${pair%%:*}"; bud="${pair##*:}"
+    python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+      --method cem --cost l2 --no-fallback \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "am_flat_cem_l2_off${off}_b${bud}_s${SEED}"
+  done
+  ;;
+
+am_eval_hier)
+  AM_LEWM="runs/antmaze_medium/lewm_s${SEED}"
+  AM_LAT="latents/antmaze_medium.pt"
+  AM_HEADS="runs/antmaze_medium/heads_flow_pi_s${SEED}.pt"
+  AM_SUB="runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt"
+  AM_OPT="runs/antmaze_medium/option_flow_om_T16_s${SEED}.pt"
+  for pair in "200:400" "400:600"; do
+    off="${pair%%:*}"; bud="${pair##*:}"
+    python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+      --heads "$AM_HEADS" --method hier --option "$AM_OPT" --cost hilbert \
+      --w-dist 4 --search learned --subgoal "$AM_SUB" --snap 0 --mix-bank 0.0 \
+      --pi-samples 1 --om-temp 0.0 --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+      --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "am_hier_flow_om_T16_t0_off${off}_b${bud}_s${SEED}"
+  done
+  ;;
+
 *)
   echo "Unknown stage: $STAGE" >&2
   exit 1

@@ -45,6 +45,11 @@ TWOROOM_CALLABLES = [
     {'method': '_set_goal_state', 'args': {'goal_state': {'value': 'goal_pos_agent'}}},
 ]
 
+ANTMAZE_CALLABLES = [
+    {'method': 'set_state', 'args': {'qpos': {'value': 'qpos'}, 'qvel': {'value': 'qvel'}}},
+    {'method': 'set_goal', 'args': {'goal_xy': {'value': 'goal_pos_agent'}}},
+]
+
 TASKS = {
     'pusht': {
         'env_name': 'swm/PushT-v1',
@@ -88,6 +93,21 @@ TASKS = {
         'displace': None,
         'probe': 'observation',  # diagnose's state probe
         'cem_iters': 10,  # LeWM's CEM: 30 on PushT, 10 elsewhere
+    },
+    'antmaze-medium': {
+        'env_name': 'swm/OGBMaze-v0',
+        'env_kwargs': {'loco_env_type': 'ant', 'maze_env_type': 'maze', 'maze_type': 'medium',
+                       'ob_type': 'pixels', 'width': 64, 'height': 64,
+                       'terminate_at_goal': True, 'add_noise_to_goal': False},
+        'dataset': 'ogb_visual_antmaze_medium.lance',
+        'hf': None,
+        'lewm': None,
+        'frameskip': 5,
+        'extras': ('pos_agent', 'qpos'),
+        'callables': ANTMAZE_CALLABLES,
+        'displace': None,
+        'probe': 'pos_agent',
+        'cem_iters': 10,
     },
     'tworoom': {
         'env_name': 'swm/TwoRoom-v1',

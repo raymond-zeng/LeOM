@@ -98,8 +98,28 @@ case "$EXP" in
     echo "=== Cube-Double LeWM Fine-Tune with --arm idm (3 epochs on L40S) ==="
     sub cd-lewm-i  --gres=gpu:l40s:1 --cpus-per-task=6 --mem=64G --time=04:00:00 --export=ALL,CD_LEWM_EPOCHS=3 cd_lewm_idm >/dev/null
     ;;
+  am_smoke)
+    echo "=== Visual AntMaze-Medium Smoke Test (fetch + visual parity + train + encode + heads + eval) ==="
+    sub am-smoke --cpus-per-task=4 --mem=32G --time=00:20:00 am_smoke >/dev/null
+    ;;
+  am_prep)
+    echo "=== Visual AntMaze-Medium Prep (fetch official OGBench -> LeWM 4ep L40S -> encode -> diagnose) ==="
+    j1=$(sub am-fetch --cpus-per-task=4 --mem=64G --time=00:45:00 am_fetch)
+    j2=$(sub am-lewm  --dependency=afterok:$j1 --gres=gpu:l40s:1 --cpus-per-task=6 --mem=64G --time=04:00:00 am_lewm)
+    j3=$(sub am-enc   --dependency=afterok:$j2 --cpus-per-task=4 --mem=64G --time=02:00:00 am_encode)
+    sub am-diag       --dependency=afterok:$j3 --mem=64G --time=00:30:00 am_diagnose >/dev/null
+    ;;
+  am_train_eval)
+    echo "=== Visual AntMaze-Medium Stage 2 Train + Eval ==="
+    j1=$(sub am-head --time=02:00:00 am_heads_flow)
+    j2=$(sub am-sg16 --time=02:00:00 am_subgoal_k16)
+    j3=$(sub am-fom  --dependency=afterok:$j1:$j2 --time=04:00:00 am_flow_om_T16)
+    sub am-ev-base   --dependency=afterok:$j1:$j2 --mem=64G --time=02:00:00 am_eval_baselines >/dev/null
+    sub am-ev-cem    --mem=64G --time=02:00:00 am_eval_cem >/dev/null
+    sub am-ev-hier   --dependency=afterok:$j3     --gres=gpu:l40s:1 --mem=64G --time=02:00:00 am_eval_hier >/dev/null
+    ;;
   *)
-    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_smoke, cd_prep, cd_train_eval, cd_diag, cd_lewm_resume, cd_lewm_idm)" >&2
+    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_*, am_smoke, am_prep, am_train_eval)" >&2
     exit 1
     ;;
 esac
