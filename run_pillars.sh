@@ -350,6 +350,80 @@ cd_eval_hier)
   done
   ;;
 
+cd_eval_hier_nogsnap)
+  CD_LEWM="runs/cube_double/lewm_s${SEED}"
+  CD_LAT="latents/cube_double.pt"
+  CD_HEADS="runs/cube_double/heads_flow_pi_s${SEED}.pt"
+  CD_SUB="runs/cube_double/subgoal_fm_k16_s${SEED}.pt"
+  CD_OPT="runs/cube_double/option_flow_om_T16_s${SEED}.pt"
+  for eps in "0" "5.0"; do
+    eps_args=()
+    eps_tag="epsdef"
+    if [[ "$eps" != "0" ]]; then
+      eps_args=(--eps "$eps")
+      eps_tag="eps${eps}"
+    fi
+    for pair in "100:200" "150:250"; do
+      off="${pair%%:*}"; bud="${pair##*:}"
+      python -m leom.evaluate --task cube-double --lewm "$CD_LEWM" --latents "$CD_LAT" \
+        --heads "$CD_HEADS" --method hier --option "$CD_OPT" --cost hilbert \
+        --w-dist 4 --search learned --subgoal "$CD_SUB" --snap 0 --mix-bank 0.0 \
+        --pi-samples 1 --om-temp 0.0 --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+        "${eps_args[@]}" \
+        --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+        --tag "cd_hier_flow_om_T16_t0_nogsnap_${eps_tag}_off${off}_b${bud}_s${SEED}"
+    done
+  done
+  ;;
+
+cd_diagnose)
+  CD_LEWM="${CD_LEWM:-runs/cube_double/lewm_s${SEED}}"
+  CD_LAT="${CD_LAT:-latents/cube_double.pt}"
+  python -m leom.diagnose --task cube-double --latents "$CD_LAT" --lewm "$CD_LEWM" \
+    --seed "$SEED" --tag "${CD_DIAG_TAG:-_ep1_s${SEED}}"
+  python - "$CD_LAT" "$SEED" <<'PY'
+import sys, torch
+from leom.data import LatentBuffer
+from leom.metrics import fit_probe
+from leom.common import pick_device, seed_all
+
+lat_path, seed = sys.argv[1], int(sys.argv[2])
+gen = seed_all(seed)
+dev = pick_device('auto')
+tr = LatentBuffer.load(lat_path, dev, 'train', seed=seed)
+va = LatentBuffer.load(lat_path, dev, 'val', seed=seed)
+q_tr, q_va = tr.extras['qpos'], va.extras['qpos']
+print(f'[cd_probe] qpos shape={tuple(q_tr.shape)} obs shape={tuple(tr.extras["observation"].shape)}')
+n = min(len(tr), 200_000)
+idx = torch.randperm(len(tr), generator=gen)[:n].to(dev)
+# OGBench cube-double qpos: [arm+gripper (0:-14), cube0 pos/quat (-14:-7), cube1 pos/quat (-7:)]
+D = q_tr.shape[-1]
+slices = {
+    'arm_gripper': slice(0, D - 14),
+    'cube0_pos': slice(D - 14, D - 11),
+    'cube0_quat': slice(D - 11, D - 7),
+    'cube1_pos': slice(D - 7, D - 4),
+    'cube1_quat': slice(D - 4, D),
+}
+for name, sl in slices.items():
+    y_tr, y_va = q_tr[idx, sl], q_va[:, sl]
+    probe = fit_probe(tr.z[idx], y_tr)
+    pred = probe(va.z)
+    mse = (pred - y_va).pow(2).mean().item()
+    var = (y_va - y_va.mean(0, keepdim=True)).pow(2).mean().item()
+    r2 = 1.0 - mse / max(var, 1e-12)
+    l2 = (pred - y_va).norm(dim=-1).mean().item()
+    print(f'[cd_probe] {name:12s} R2={r2:.4f} L2={l2:.4f} (std_norm={(y_va - y_va.mean(0)).norm(dim=-1).mean().item():.4f})')
+PY
+  ;;
+
+cd_lewm_idm)
+  python -m leom.train_lowlevel --task cube-double \
+    --init "runs/cube_double/lewm_s${SEED}" --arm idm \
+    --epochs "${CD_LEWM_EPOCHS:-3}" --batch 128 --workers 6 \
+    --seed "$SEED" --out "runs/cube_double/lewm_idm_s${SEED}"
+  ;;
+
 *)
   echo "Unknown stage: $STAGE" >&2
   exit 1

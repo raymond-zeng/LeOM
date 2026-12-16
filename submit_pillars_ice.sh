@@ -81,12 +81,25 @@ case "$EXP" in
     j1=$(sub cd-head  --dependency=afterok:$j0 --time=02:00:00 cd_heads_flow)
     j2=$(sub cd-sg16  --dependency=afterok:$j0 --time=02:00:00 cd_subgoal_k16)
     j3=$(sub cd-fom   --dependency=afterok:$j1:$j2 --time=04:00:00 cd_flow_om_T16)
-    sub cd-ev-base --dependency=afterok:$j1:$j2 --time=02:00:00 cd_eval_baselines >/dev/null
-    sub cd-ev-cem  --dependency=afterok:$j0     --time=02:00:00 cd_eval_cem >/dev/null
-    sub cd-ev-hier --dependency=afterok:$j3     --time=02:00:00 cd_eval_hier >/dev/null
+    sub cd-ev-base --dependency=afterok:$j1:$j2 --mem=64G --time=02:00:00 cd_eval_baselines >/dev/null
+    sub cd-ev-cem  --dependency=afterok:$j0     --mem=64G --time=02:00:00 cd_eval_cem >/dev/null
+    sub cd-ev-hier --dependency=afterok:$j3     --gres=gpu:l40s:1 --mem=64G --time=02:00:00 cd_eval_hier >/dev/null
+    ;;
+  cd_diag)
+    echo "=== Cube-Double Zero-Retrain Diagnostic (no-gsnap + eps=5.0 + per-cube probe R2) ==="
+    sub cd-diag    --mem=64G --time=00:30:00 cd_diagnose >/dev/null
+    sub cd-ev-nogs --gres=gpu:l40s:1 --mem=64G --time=01:30:00 cd_eval_hier_nogsnap >/dev/null
+    ;;
+  cd_lewm_resume)
+    echo "=== Cube-Double Resume LeWM (4 epochs total on L40S) ==="
+    sub cd-lewm-r  --gres=gpu:l40s:1 --cpus-per-task=6 --mem=64G --time=04:00:00 --export=ALL,CD_LEWM_EPOCHS=4 cd_lewm >/dev/null
+    ;;
+  cd_lewm_idm)
+    echo "=== Cube-Double LeWM Fine-Tune with --arm idm (3 epochs on L40S) ==="
+    sub cd-lewm-i  --gres=gpu:l40s:1 --cpus-per-task=6 --mem=64G --time=04:00:00 --export=ALL,CD_LEWM_EPOCHS=3 cd_lewm_idm >/dev/null
     ;;
   *)
-    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_smoke, cd_prep, cd_train_eval)" >&2
+    echo "Unknown experiment: $EXP (expected exp1..exp5, cd_smoke, cd_prep, cd_train_eval, cd_diag, cd_lewm_resume, cd_lewm_idm)" >&2
     exit 1
     ;;
 esac
