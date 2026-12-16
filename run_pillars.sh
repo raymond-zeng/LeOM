@@ -442,7 +442,7 @@ ep0 = ds.load_episode(0)
 t = TASKS['antmaze-medium']
 env = swm.World(t['env_name'], num_envs=1, image_shape=(64, 64), max_episode_steps=100, **t['env_kwargs'])
 env.reset()
-single = env.envs.envs[0]
+single = env.envs.envs[0].unwrapped
 single.set_state(ep0['qpos'][0], ep0['qvel'][0])
 single.set_goal(goal_xy=ep0['pos_agent'][20])
 rendered = single.render()
