@@ -434,7 +434,7 @@ am_smoke)
     --dataset visual-antmaze-medium-navigate-v0-val \
     --max-episodes 4 --out "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" --overwrite
   python - "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" <<'PY'
-import sys, numpy as np, torch, torch.nn.functional as F, stable_worldmodel as swm
+import sys, numpy as np, stable_worldmodel as swm
 from leom.antmaze_env import register_antmaze
 from leom.tasks import TASKS
 
@@ -442,21 +442,17 @@ register_antmaze()
 ds = swm.data.LanceDataset(sys.argv[1])
 ep0 = ds.load_episode(0)
 t = TASKS['antmaze-medium']
-env = swm.World(t['env_name'], num_envs=1, image_shape=(224, 224), max_episode_steps=100, **t['env_kwargs'])
+env = swm.World(t['env_name'], num_envs=1, image_shape=t['image_shape'], max_episode_steps=100, **t['env_kwargs'])
 env.reset()
 single = env.envs.envs[0].unwrapped
 single.set_state(ep0['qpos'][0], ep0['qvel'][0])
 single.set_goal(goal_xy=ep0['pos_agent'][20])
-rendered = single.render()  # (224, 224, 3)
+rendered = single.render()  # (64, 64, 3)
 ds_px = np.asarray(ep0['pixels'][0])
 if ds_px.ndim == 3 and ds_px.shape[0] == 3:
     ds_px = np.transpose(ds_px, (1, 2, 0))
-ren_64 = F.interpolate(
-    torch.from_numpy(rendered).permute(2, 0, 1)[None].float(),
-    size=(64, 64), mode='bilinear', antialias=True, align_corners=False
-)[0].permute(1, 2, 0).numpy()
-mae = np.abs(ren_64 - ds_px.astype(np.float32)).mean()
-print(f'[am_smoke] render shape={rendered.shape} ds shape={ds_px.shape} MAE(64x64)={mae:.2f}/255')
+mae = np.abs(rendered.astype(np.float32) - ds_px.astype(np.float32)).mean()
+print(f'[am_smoke] render shape={rendered.shape} ds shape={ds_px.shape} MAE={mae:.2f}/255')
 PY
   python -m leom.train_lowlevel --task antmaze-medium \
     --dataset "$SMOKE_DIR/ogb_visual_antmaze_medium.lance" \

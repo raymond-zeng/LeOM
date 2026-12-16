@@ -97,8 +97,9 @@ TASKS = {
     'antmaze-medium': {
         'env_name': 'leom/OGBAntMaze-v0',
         'env_kwargs': {'loco_env_type': 'ant', 'maze_env_type': 'maze', 'maze_type': 'medium',
-                       'ob_type': 'pixels', 'width': 224, 'height': 224,
+                       'ob_type': 'pixels', 'width': 64, 'height': 64, 'camera_name': 'back',
                        'terminate_at_goal': True, 'add_noise_to_goal': False},
+        'image_shape': (64, 64),
         'dataset': 'ogb_visual_antmaze_medium.lance',
         'hf': None,
         'lewm': None,

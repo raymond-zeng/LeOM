@@ -596,7 +596,8 @@ def main():
     if task['env_name'] == 'leom/OGBAntMaze-v0':
         from leom.antmaze_env import register_antmaze
         register_antmaze()
-    world = swm.World(task['env_name'], num_envs=args.num_eval, image_shape=(224, 224),
+    world = swm.World(task['env_name'], num_envs=args.num_eval,
+                      image_shape=task.get('image_shape', (224, 224)),
                       max_episode_steps=2 * args.budget, **task['env_kwargs'])
     policy.set_world(world)
     world.set_policy(policy)
