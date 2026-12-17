@@ -1,4 +1,5 @@
-"""Compare first commands at matched states before any further PACE runs."""
+"""Audit paired PushT search experiments and the archived first decisions."""
+import csv
 import json
 from pathlib import Path
 
@@ -54,6 +55,11 @@ def continuation_summary(t, mask):
 
 def arm_audit(directory, record, run, first_indices=None):
     with np.load(directory/'hops.npz') as h, np.load(directory/'trace.npz') as t:
+        from scripts.stage1_report import validate
+        h, t = dict(h), dict(t)
+        validate(h, t, record, run.arm, rows_per_search=run.rows)
+        for key in ('episodes','starts'):
+            np.testing.assert_array_equal(t[key],record[key])
         use = h['block'] == 0
         np.testing.assert_array_equal(h['lane'][use], np.arange(1000))
         use &= ~h['snap']
@@ -70,7 +76,15 @@ def arm_audit(directory, record, run, first_indices=None):
                       first_blocks=float(h['steps'][valid].mean()/5),
                       timeout_pct=float(100*h['timeout'][valid].mean()),
                       progress=float(h['realized'][valid].mean()))
+        result.update(hops=len(h['lane']), observed=int(h['complete'].sum()),
+                      option_rows=record['option_rows'], predictor_rows=record['predictor_rows'])
+        if run.cross:
+            y = np.array(record['episode_successes'])
+            result.update(old_pct=100*y[:500].mean(),added_pct=100*y[500:].mean())
         if run.arm.width > 1:
+            obs = h['complete'] & (h['slot']>=0)
+            result.update(all_searched_failure_pct=float(100*h['p_fail'][obs].mean()),
+                          all_searched_timeout_pct=float(100*h['timeout'][obs].mean()))
             result.update(failure_pct=float(100*h['p_fail'][valid].mean()),
                           progress_error=float(h['realized_minus_predicted'][valid].mean()),
                           first_stats=continuation_summary(t, (0, searched[0])),
@@ -94,6 +108,11 @@ def compare_campaign(root, nominal, indices, k5):
         assert [row['episodes'],row['starts']]==nominal
         scores[name] = np.asarray(row['episode_successes'])
     cross = {}
+    code = {}
+    assert pool['nominal']==digest_pairs(nominal)
+    assert set(pool['calibration_episodes']).isdisjoint(nominal[0])
+    for prior in (k5,row):
+        assert all(calibration['hashes'][k]==v for k,v in prior['hashes'].items())
     for run in batch():
         path = root/('cross' if run.cross else 'nominal')/run.name
         if not (path/'episodes.json').exists():
@@ -101,8 +120,19 @@ def compare_campaign(root, nominal, indices, k5):
             continue
         row = json.loads((path/'episodes.json').read_text())
         assert row['run']==asdict(run) and row['split_sha256']==pool['split']
+        assert len(row['episode_successes']) == 1000
+        cfg = row['cfg']
+        assert cfg['w_fail'] == run.weight and cfg['n_hops'] == run.arm.depth
+        assert cfg['samples'] == run.arm.width and cfg['iters'] == 1
+        assert cfg['goal_snap'] and cfg['w_dist']==4 and cfg['w_tau']==1 and cfg['eps']==10.21
+        assert code.setdefault('digest',row['code']) == row['code']
+        assert all(calibration['hashes'][k]==v for k,v in row['hashes'].items())
         data = [row[k] for k in ('episodes','starts','goal_episodes','goal_starts')]
         if run.transform != 'raw':
+            fit = calibration[run.arm.model]
+            assert row['calibration']['alpha']==0.
+            assert row['calibration']['bias']==(0 if run.transform=='temperature' else fit['cal_bias'])
+            assert row['calibration']['scale']==(1 if run.transform=='bias' else fit['cal_scale'])
             assert row['calibration']['hops_sha256']==calibration['hops_sha256']
         if run.cross:
             assert digest_pairs(data)==pool['cohort']
@@ -121,13 +151,20 @@ def compare_campaign(root, nominal, indices, k5):
             ci_pp=(100*np.quantile(w@d.astype(np.float32),[.025,.975])).tolist())
 
     w = weights(nominal[0])
-    for name in scores.keys() - {'uniform','k5','matched'}:
+    for name in sorted(scores.keys() - {'uniform','k5','matched'}):
         for ref in ['k5','uniform','matched']:
             compare(name+' - '+ref,scores[name]-scores[ref],w)
     for a,b in [('ens_96x8','ens_96x1'),('full_s768','full_s8'),('raw_s768','raw_s8'),
                 ('ens_shuffle_k','ens_shuffle')]+[(f'full_s{s}',f'raw_s{s}') for s in (8,64,768)]:
         if a in scores and b in scores:
             compare(a+' - '+b,scores[a]-scores[b],w)
+    if {'full_s768','raw_s768','full_k5'} <= scores.keys():
+        compare('calibration x depth',scores['full_k5']-scores['matched']
+                -scores['full_s768']+scores['raw_s768'],w)
+        compare('full_k5 - full_s768',scores['full_k5']-scores['full_s768'],w)
+        for name in ['temperature','bias','weight15','weight50','weight150']:
+            if name in scores:
+                compare('full_k5 - '+name,scores['full_k5']-scores[name],w)
     if {'full_s768','full_s8','raw_s768','raw_s8'} <= scores.keys():
         compare('calibration x width',scores['full_s768']-scores['full_s8']
                 -scores['raw_s768']+scores['raw_s8'],w)
@@ -160,6 +197,28 @@ def compare_campaign(root, nominal, indices, k5):
                 for b in cross:
                     if a in cross and b!=a:
                         compare(label+' '+a+' - '+b,(cross[a]-cross[b])[sub],w)
+    if not report['missing']:
+        for left,right in [('ens_768x8','ens_mc_noise'),('ens_shuffle','ens_shuffle_k')]:
+            with np.load(root/'nominal'/left/'trace.npz') as l, np.load(root/'nominal'/right/'trace.npz') as r:
+                for key in ['suffix_sd','root_sd','mc_var','corr_a_d']:
+                    np.testing.assert_allclose(l[key][0],r[key][0],rtol=1e-5,atol=1e-8)
+        tables = []
+        for name,item in report['arms'].items():
+            data = {k:v for k,v in item.items() if np.isscalar(v)}
+            for i,n in enumerate(item['first_hist'],1):
+                data[f'blocks_{i}'] = n
+            for k,v in item.get('first_stats',{}).items():
+                if isinstance(v,dict):
+                    data['first_mean_'+k] = v['mean']
+            tables.append(dict(arm=name,**data))
+        for filename, rows in [('rates.csv',tables),('contrasts.csv',
+                [dict(contrast=k,pp=v['delta_pp'],lo=v['ci_pp'][0],hi=v['ci_pp'][1])
+                 for k,v in report['contrasts'].items()])]:
+            with (root/filename).open('w', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for row in rows for k in row)),
+                                        lineterminator='\n')
+                writer.writeheader()
+                writer.writerows(rows)
     (root/'audit.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
     print(len(report['arms']), 'completed Phase 3 arms, missing', report['missing'])
 

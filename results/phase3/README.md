@@ -1,6 +1,6 @@
 # Phase 3 PushT protocol
 
-**Status** — The first decisions below are archived Phase 1–2 evidence. Phase 3 tests the proposed mechanisms. [Exact array indices](arms.txt) · [First-decision diagnostics](first.json) · [Run definitions](../../scripts/phase3.py) · [Tests](../../tests/test_phase3.py)
+**[All 26 arms completed. Read the results and paired comparisons](RESULTS.md).** The first decisions below are archived Phase 1–2 evidence. [Exact array indices](arms.txt) · [First-decision diagnostics](first.json) · [Run definitions](../../scripts/phase3.py) · [Tests](../../tests/test_phase3.py)
 
 ## Launch record
 

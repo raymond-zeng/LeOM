@@ -48,7 +48,7 @@ def paired(arm, ref):
     assert len(arm['episode_successes']) == 1000 and set(arm['episode_successes']) <= {0, 1}
 
 
-def validate(h, t, record, arm):
+def validate(h, t, record, arm, *, rows_per_search=None):
     block, lane = np.nonzero(t['new'].T)[::-1]
     for key in ['snap', 'slot', 'contact', 'tau', 'p_fail', 'predicted', 'depth']:
         np.testing.assert_array_equal(
@@ -72,7 +72,8 @@ def validate(h, t, record, arm):
         assert np.array_equal(searched, np.isfinite(h[k]))
     assert ((h['p_fail'][searched] >= 0) & (h['p_fail'][searched] <= 1)).all()
     assert np.array_equal(searched, ~h['snap'] & (arm.width > 1))
-    assert record['option_rows'] == int(searched.sum()) * arm.width * arm.depth
+    rows = arm.width * arm.depth if rows_per_search is None else rows_per_search
+    assert record['option_rows'] == int(searched.sum()) * rows
     assert (h['selected_prefix_depth'][searched] >= 1).all() and (
         h['selected_prefix_depth'] <= arm.depth
     ).all()
