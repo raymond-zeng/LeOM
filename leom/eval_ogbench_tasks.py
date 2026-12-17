@@ -20,48 +20,58 @@ import ogbench  # noqa: F401 - registers visual-antmaze-* envs
 import torch
 
 from leom.common import CSVLog, pick_device, results_dir, seed_all
+from leom.controller import HeadController
 from leom.data import LatentBuffer
-from leom.heads import FlowActionHead, FlowOptionModel, load_heads, load_option, load_subgoal
+from leom.distance import make_cost
 from leom.lowlevel import Window, load_lewm
-from leom.planner import (CommandPlanner, FlatAgent, HierAgent,
-                          ProposerAgent, make_cost)
+from leom.planner import CommandPlanner, FlatAgent, HierAgent, PlannerConfig, ProposerAgent
 from leom.tasks import TASKS
+from leom.train_heads import load_heads
+from leom.train_option import load_option
+from leom.train_subgoal import load_subgoal
 
 
 def build_agent(args, ll, buf, dev):
-    heads, _ = load_heads(args.heads, dev) if args.heads else ({}, {})
-    pi = heads.get('controller')
-    if pi is not None and isinstance(pi, FlowActionHead):
-        pi.n_samples = args.pi_samples
-        if args.pi_flow_steps > 0:
-            pi.n_steps = args.pi_flow_steps
-        if args.pi_flow_temp >= 0.0:
-            pi.temp = args.pi_flow_temp
-        if args.pi_samples > 1:
-            pi.set_lowlevel(ll)
+    heads = load_heads(args.heads, dev)[0] if args.heads else {}
+    om = dH = ocfg = None
+    if args.option:
+        om, dH, ocfg = load_option(args.option, dev)
+        if args.om_temp >= 0.0:
+            for m in getattr(om, 'members', [om]):
+                if hasattr(m, 'temp'):
+                    m.temp = args.om_temp
+        heads['dH'] = dH
 
-    om, dH, ocfg = load_option(args.option, dev) if args.option else (None, None, None)
-    if om is not None and isinstance(om, FlowOptionModel) and args.om_temp >= 0.0:
-        om.temp = args.om_temp
     eps = args.eps or (ocfg['eps'] if ocfg else buf.default_eps())
-    cost = make_cost(args.cost, heads, dH, ocfg['T_max'] if ocfg else 8) if args.cost else None
+    pi = HeadController(
+        heads['controller'],
+        lowlevel=ll if args.pi_samples > 1 else None,
+        n_samples=args.pi_samples,
+    )
 
     if args.method == 'pi':
         return FlatAgent(pi), eps
     if args.method == 'proposer':
-        prop, _ = load_subgoal(args.subgoal, dev)
-        return ProposerAgent(pi, prop, eps=eps, snap=0), eps
+        prop = load_subgoal(args.subgoal, dev)
+        return ProposerAgent(pi, prop, T_max=ocfg['T_max'] if ocfg else 16, eps=eps, snap=0), eps
     if args.method == 'hier':
-        prop, _ = load_subgoal(args.subgoal, dev) if args.subgoal else (None, None)
-        planner = CommandPlanner(
-            om, cost, n_hops=args.n_hops, w_tau=args.w_tau, w_dist=args.w_dist,
-            w_fail=args.w_fail, subgoal=prop, snap=0, mix_bank=0.0,
-            p_direct=args.p_direct, goal_snap=args.goal_snap,
-            min_hop_dist=args.min_hop_dist,
+        cost_gamma = ocfg.get('dH_gamma', 0.99) if (args.cost == 'dH_linear' and ocfg) else 0.99
+        cost = make_cost(args.cost, heads, buf, gamma=cost_gamma)
+        cfg = PlannerConfig(
+            n_hops=args.n_hops, samples=4096, score='landing',
+            w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail,
+            snap=0, mix_bank=0.0,
+            p_direct=args.p_direct, goal_snap=args.goal_snap, min_hop_dist=args.min_hop_dist,
+            search='learned',
+            T_max=ocfg['T_max'], eps=eps,
+            u_max=ocfg.get('u_max', float('inf')),
         )
+        proposer = load_subgoal(args.subgoal, dev)
+        planner = CommandPlanner(om, cost, None, cfg, proposer=proposer)
+        ens = heads.get('ensemble')
         agent = HierAgent(
-            planner, pi, ll, T_max=ocfg['T_max'], eps=eps,
-            fallback=None, commit=False,
+            ll, pi, om, planner, None,
+            uncertainty=ens.disagreement if ens is not None else None,
         )
         return agent, eps
     raise ValueError(f'Unsupported method: {args.method}')
@@ -136,8 +146,6 @@ def main():
     ap.add_argument('--goal-snap', action='store_true')
     ap.add_argument('--eps', type=float, default=0.0)
     ap.add_argument('--pi-samples', type=int, default=1)
-    ap.add_argument('--pi-flow-steps', type=int, default=0)
-    ap.add_argument('--pi-flow-temp', type=float, default=-1.0)
     ap.add_argument('--om-temp', type=float, default=-1.0)
     ap.add_argument('--episodes-per-task', type=int, default=30)
     ap.add_argument('--budget', type=int, default=1000)
