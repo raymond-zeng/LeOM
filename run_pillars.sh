@@ -607,6 +607,34 @@ am_eval_followup)
   done
   ;;
 
+am_eval_ogbench5)
+  AM_LEWM="runs/antmaze_medium/lewm_s${SEED}"
+  AM_LAT="latents/antmaze_medium.pt"
+  AM_HEADS="runs/antmaze_medium/heads_flow_pi_s${SEED}.pt"
+  AM_SUB="runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt"
+  AM_OPT="runs/antmaze_medium/option_flow_om_T16_s${SEED}.pt"
+  python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+    --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" \
+    --method pi --pi-samples 1 --episodes-per-task 30 --budget 1000 --seed "$SEED" \
+    --tag "ogb5_flow_pi_m1_s${SEED}"
+  python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+    --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" --subgoal "$AM_SUB" \
+    --method proposer --pi-samples 1 --episodes-per-task 30 --budget 1000 --seed "$SEED" \
+    --tag "ogb5_proposer_k16_s${SEED}"
+  for cost in hilbert dH_linear; do
+    python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+      --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" --subgoal "$AM_SUB" \
+      --option "$AM_OPT" --method hier --cost "$cost" --om-temp 0.0 --goal-snap \
+      --episodes-per-task 30 --budget 1000 --seed "$SEED" \
+      --tag "ogb5_hier_flow_om_T16_t0_gsnap_${cost}_s${SEED}"
+  done
+  python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+    --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" --subgoal "$AM_SUB" \
+    --option "$AM_OPT" --method hier --cost dH_linear --om-temp 0.0 \
+    --episodes-per-task 30 --budget 1000 --seed "$SEED" \
+    --tag "ogb5_hier_flow_om_T16_t0_nogsnap_dH_linear_s${SEED}"
+  ;;
+
 *)
   echo "Unknown stage: $STAGE" >&2
   exit 1
