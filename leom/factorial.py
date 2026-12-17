@@ -382,7 +382,7 @@ def hop_records(trace, hit, budget, fs, last_value, last_distance, eps, limit):
         lane=lane,
         block=block,
         steps=duration,
-        contact=at('contact'),
+        **({'contact': at('contact')} if 'contact' in trace else {}),
         slot=at('slot'),
         snap=at('snap'),
         task_hit=last & (hit[lane] > 0),

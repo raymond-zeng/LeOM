@@ -1,0 +1,114 @@
+{
+  "bias": 0.3681294620037079,
+  "tail_weight": 3.4601379230571103,
+  "bias_vs_raw": {
+    "non_snap": 996,
+    "changed_slot": 22,
+    "wins": 75,
+    "losses": 53,
+    "net_wins_changed_slot": 4
+  },
+  "mean8_vs_one": {
+    "non_snap": 996,
+    "changed_slot": 941,
+    "wins": 70,
+    "losses": 74,
+    "net_wins_changed_slot": -5
+  },
+  "single": {
+    "success_pct": 29.9,
+    "censored": 241,
+    "completed": {
+      "n": 24600,
+      "steps": 8.791056910569106,
+      "failure_pct": 0.22197788953781128,
+      "timeout_pct": 6.308943089430895
+    },
+    "first": {
+      "n": 998,
+      "steps": 15.275551102204409,
+      "failure_pct": 0.5795328617095947,
+      "timeout_pct": 13.527054108216433
+    }
+  },
+  "single_cal": {
+    "success_pct": 30.4,
+    "censored": 220,
+    "completed": {
+      "n": 25894,
+      "steps": 8.41198733297289,
+      "failure_pct": 1.9152876138687134,
+      "timeout_pct": 5.61906233104194
+    },
+    "first": {
+      "n": 998,
+      "steps": 14.639278557114228,
+      "failure_pct": 3.0899720191955566,
+      "timeout_pct": 11.823647294589177
+    }
+  },
+  "ensemble": {
+    "success_pct": 28.599999999999998,
+    "censored": 185,
+    "completed": {
+      "n": 27427,
+      "steps": 7.989390017136398,
+      "failure_pct": 0.35863468050956726,
+      "timeout_pct": 4.743500929740766
+    },
+    "first": {
+      "n": 997,
+      "steps": 14.874623871614844,
+      "failure_pct": 1.4437456130981445,
+      "timeout_pct": 11.735205616850552
+    }
+  },
+  "ensemble_cal": {
+    "success_pct": 27.800000000000004,
+    "censored": 168,
+    "completed": {
+      "n": 28609,
+      "steps": 7.646195253241987,
+      "failure_pct": 1.618868112564087,
+      "timeout_pct": 4.124576182320249
+    },
+    "first": {
+      "n": 997,
+      "steps": 14.648946840521564,
+      "failure_pct": 3.7023744583129883,
+      "timeout_pct": 10.932798395185557
+    }
+  },
+  "geo": {
+    "success_pct": 26.5,
+    "censored": 400,
+    "completed": {
+      "n": 16679,
+      "steps": 13.011571437136519,
+      "failure_pct": 1.6016172170639038,
+      "timeout_pct": 15.894238263684873
+    },
+    "first": {
+      "n": 997,
+      "steps": 19.012036108324974,
+      "failure_pct": 2.813249349594116,
+      "timeout_pct": 22.066198595787363
+    }
+  },
+  "uniform": {
+    "success_pct": 26.200000000000003,
+    "censored": 575,
+    "completed": {
+      "n": 9874,
+      "steps": 22.59317399230302,
+      "failure_pct": null,
+      "timeout_pct": 41.978934575653234
+    },
+    "first": {
+      "n": 994,
+      "steps": 22.28370221327968,
+      "failure_pct": null,
+      "timeout_pct": 34.50704225352113
+    }
+  }
+}
