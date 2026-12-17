@@ -19,7 +19,7 @@ import math
 
 import torch
 
-from leom.heads import FlowMatchingSubgoalHead
+from leom.heads import FlowMatchingSubgoalHead, FlowOptionModel
 from leom.hops import Hops, imagine
 
 
@@ -40,6 +40,11 @@ class PlannerConfig:
     w_fail: float = 5.0
     w_unc: float = 0.0  # epistemic uncertainty penalty on OptionEnsemble out['unc'] (0: off)
     p_lcb: float = 0.0  # lower confidence bound multiplier on out['unc_p'] (0: off)
+    om_samples: int = 1  # FlowOptionModel samples per hop for distributional/CVaR scoring (>1: multi-sample)
+    cvar_alpha: float = 0.0  # worst-alpha fraction for CVaR over multi-sample landings (0: expected mean)
+    route_unc: float = 0.0  # epistemic uncertainty threshold to route hop to upgraded controller (0: off)
+    route_p: float = 0.0  # predicted p_succ threshold to route hop to upgraded controller (0: off)
+    route_random: float = 0.0  # matched-rate random routing probability control (0: off)
     score: str = 'landing'  # 'landing' | 'commanded' | 'commanded_wfail' | 'progress'
     p_min: float = 0.0  # reachability constraint for progress score (0: unconstrained)
     min_hop_dist: float = 0.0  # reject/penalize candidate subgoals with ||c - z|| < min_hop_dist
@@ -167,6 +172,25 @@ class CommandPlanner:
         pick = torch.randint(cand.size(1), (N, n_pick), device=zk.device)
         return cand.gather(1, pick[..., None].expand(-1, -1, cand.size(-1)))
 
+    def _query_om(self, z, c):
+        if self.cfg.om_samples > 1 and isinstance(self.om, FlowOptionModel):
+            return self.om(z, c, n_samples=self.cfg.om_samples)
+        return self.om(z, c)
+
+    def _terminal_cost(self, out, gg):
+        c = self.cfg
+        if c.om_samples > 1 and 'landings' in out and out['landings'].dim() == 3 and out['landings'].size(1) > 1:
+            M = min(c.om_samples, out['landings'].size(1))
+            lands = out['landings'][:, :M]
+            N, _, D = lands.shape
+            gg_m = gg[:, None].expand(N, M, D)
+            dists = self.cost(lands.reshape(N * M, D), gg_m.reshape(N * M, D)).view(N, M)
+            if c.cvar_alpha > 0.0:
+                k_cvar = max(1, min(M, int(math.ceil(c.cvar_alpha * M))))
+                return dists.topk(k_cvar, dim=1, largest=True).values.mean(1)
+            return dists.mean(1)
+        return self.cost(out['landing'], gg)
+
     def _eff_p(self, out):
         p = torch.sigmoid(out['p_logit'])
         if self.cfg.p_lcb > 0.0 and 'unc_p' in out:
@@ -192,7 +216,7 @@ class CommandPlanner:
             return e
         e = c.w_tau * out['tau'] - c.w_fail * torch.log(p.clamp(min=1e-4)) + self._unc_pen(out)
         if diff_cost:
-            e = e + c.w_dist * self.cost(out['landing'], cg)
+            e = e + c.w_dist * self._terminal_cost(out, cg)
         return e
 
     def _step_score(self, z_start, ck, out, gg, run):
@@ -208,10 +232,10 @@ class CommandPlanner:
         if c.score == 'landing':
             run = run - c.w_fail * torch.log(p.clamp(min=1e-4))
             zk = out['landing']
-            total = run + c.w_dist * self.cost(zk, gg)
+            total = run + c.w_dist * self._terminal_cost(out, gg)
         elif c.score == 'progress':
             v_curr = self.cost(z_start, gg)
-            v_land = self.cost(out['landing'], gg)
+            v_land = self._terminal_cost(out, gg)
             expected_dist = p * v_land + (1.0 - p) * v_curr
             zk = out['landing']
             penalty = c.w_fail * (c.p_min - p).clamp(min=0.0) if c.p_min > 0.0 else 0.0
@@ -237,7 +261,7 @@ class CommandPlanner:
         taus, ps, lands = [], [], []
         for k in range(K):
             ck = cmds[:, :, k].reshape(B * S, D)
-            out = self.om(zk, ck)
+            out = self._query_om(zk, ck)
             self.om_rows += B * S
             run, total, zk, p = self._step_score(zk, ck, out, gg, run)
             k_best = torch.where(total < best, torch.full_like(k_best, k), k_best)
@@ -270,8 +294,11 @@ class CommandPlanner:
             off = torch.randint(1, c.T_max + 1, (len(zk),), device=z.device)
             ck = buf.z[buf.future(near, off)]
             cmds.append(ck)
-            zk = self.om(zk, ck)['landing']
-            self.om_rows += len(zk)
+            if c.score.startswith('commanded'):
+                zk = ck
+            else:
+                zk = self._query_om(zk, ck)['landing']
+                self.om_rows += len(zk)
         cmds = torch.stack(cmds, 1).view(B, S, K, D)
         cost, pred = self.evaluate(z, g, cmds)
         b = cost.argmin(1)
@@ -302,6 +329,64 @@ class CommandPlanner:
         return cmds[ar, b], {k: v[ar, b] for k, v in pred.items()}
 
     @torch.no_grad()
+    def plan_factorial(self, z, goal, terminal, transition, coefficients, propose, *, diagnostics=False, control=None):
+        """Shared one-pass prefix search. Caller handles forced goal snaps.
+
+        propose(state, goal, depth) returns [B,S,D] commands with slot zero
+        reserved for g. Changing terminal never changes the next proposal state.
+        """
+        cfg = self.cfg
+        b, d = z.shape
+        s = cfg.samples * cfg.iters
+        state = z[:, None].expand(b, s, d)
+        target = goal[:, None].expand_as(state)
+        run = z.new_zeros(b, s)
+        best = torch.full_like(run, torch.inf)
+        depth = torch.zeros_like(best, dtype=torch.long)
+        self.calls += 1
+        def step(state, run, best, depth, propose, j):
+            cmd = propose(state, target, j)
+            out = self._query_om(state.reshape(-1, d), cmd.reshape(-1, d))
+            self.om_rows += b * s
+            distance = (state - cmd).norm(dim=-1)
+            lam = torch.where(distance < cfg.eps, coefficients[:, 1:2], coefficients[:, :1])
+            shrink = lam * (cfg.eps / distance.clamp_min(1e-8)).clamp_max(1)
+            endpoints = {'cmd': cmd, 'geo': cmd + shrink[..., None] * (state - cmd),
+                         'om': out['landing'].reshape(b, s, d)}
+            short = (distance < cfg.min_hop_dist) & ((state - target).norm(dim=-1) >= cfg.min_hop_dist)
+            tau = out['tau'].reshape(b, s)
+            p = self._eff_p(out).reshape(b, s)
+            run = run + 1e4 * short + cfg.w_tau * tau
+            run = run - cfg.w_fail * p.clamp_min(1e-4).log()
+            value = self.cost(endpoints[terminal].reshape(-1, d), target.reshape(-1, d)).view(b, s)
+            total = run + cfg.w_dist * value
+            depth = torch.where(total < best, j + 1, depth)
+            best = torch.minimum(best, total)
+            return endpoints[transition], run, best, depth, cmd, value, tau, p
+
+        # Share the root commands, scores and next states exactly across all suffixes.
+        state, run, best, depth, first, predicted, tau0, p0 = step(
+            state, run, best, depth, propose, 0
+        )
+        root = state, run, best, depth
+        scores, depths = [], []
+        for m in range(control.repeats if control else 1):
+            state, run, best, depth = root
+            stream = propose if m == 0 else control.stream(m)
+            for j in range(1, cfg.n_hops):
+                state, run, best, depth = step(state, run, best, depth, stream, j)[:4]
+            scores.append(best)
+            depths.append(depth)
+        if control:
+            best, depth = control.reduce(root[2], scores, depths)
+        row = torch.arange(b, device=z.device)
+        slot = best.argmin(1)
+        selection = first[row, slot], slot, depth[row, slot], predicted[row, slot]
+        if diagnostics:
+            return *selection, tau0[row, slot], p0[row, slot]
+        return selection
+
+    @torch.no_grad()
     def plan_learned(self, z, g):
         """Commands from the learned subgoal proposer: each hop proposes the latent
         k ~ U{1..k_max} blocks toward g from the current (predicted) state. When
@@ -326,7 +411,7 @@ class CommandPlanner:
 
         zk, gg, cmds = z.repeat_interleave(S, 0), g.repeat_interleave(S, 0), []
         direct = torch.zeros(B, S, dtype=torch.bool, device=z.device)
-        direct[:, 0] = True
+        direct[:, 0] = not c.score.startswith('commanded')
         direct = direct.flatten()
         mix_mask = torch.zeros(B, S, dtype=torch.bool, device=z.device)
         if n_mix > 0:
@@ -388,8 +473,11 @@ class CommandPlanner:
                         break
                     ck[too_short] = _sample_hop(too_short, zk[too_short], gg[too_short])
             cmds.append(ck)
-            zk = self.om(zk, ck)['landing']
-            self.om_rows += len(zk)
+            if c.score.startswith('commanded'):
+                zk = ck
+            else:
+                zk = self._query_om(zk, ck)['landing']
+                self.om_rows += len(zk)
         cmds = torch.stack(cmds, 1).view(B, S, K, D)
         cost, pred = self.evaluate(z, g, cmds)
         b = cost.argmin(1)
@@ -474,7 +562,7 @@ class CommandPlanner:
         N, D = cur_z.shape
         dev = cur_z.device
         parts, tag_parts = [], []
-        if include_goal and branch_d >= 1:
+        if include_goal and not c.score.startswith('commanded') and branch_d >= 1:
             parts.append(cur_g[:, None])
             tag_parts.append(torch.tensor([-1], device=dev, dtype=torch.long))
         if prev_first is not None and len(parts) < branch_d:
@@ -593,7 +681,7 @@ class CommandPlanner:
             z_exp = zf[:, None].expand(B * N_prev, m, D).reshape(B * N_prev * m, D)
             g_exp = gf[:, None].expand(B * N_prev, m, D).reshape(B * N_prev * m, D)
             run_exp = run.reshape(B * N_prev, 1).expand(B * N_prev, m).reshape(B * N_prev * m)
-            out = self.om(z_exp, ck_flat)
+            out = self._query_om(z_exp, ck_flat)
             self.om_rows += len(ck_flat)
             new_run, stop_cost, new_z, p = self._step_score(z_exp, ck_flat, out, g_exp, run_exp)
             N_d = N_prev * m
@@ -716,7 +804,7 @@ class CommandPlanner:
         best = torch.full((B * S,), float('inf'), device=z.device)
         k_best = torch.zeros(B * S, dtype=torch.long, device=z.device)
         direct = torch.zeros(B, S, dtype=torch.bool, device=z.device)
-        direct[:, 0] = True
+        direct[:, 0] = not c.score.startswith('commanded')
         non_direct = ~direct.flatten()
 
         cmds_s1, lands_s1, taus_s1, ps_s1 = [], [], [], []
@@ -730,7 +818,7 @@ class CommandPlanner:
                     ck[non_direct] = self._beam_candidates(
                         zk[non_direct], gg[non_direct], 1, cyclic_k=False, nodes=nodes, include_goal=False,
                     )[0][:, 0]
-            out = self.om(zk, ck)
+            out = self._query_om(zk, ck)
             self.om_rows += len(ck)
             run, total, zk, p = self._step_score(zk, ck, out, gg, run)
             k_best = torch.where(total < best, torch.full_like(k_best, d), k_best)
@@ -774,7 +862,7 @@ class CommandPlanner:
 
             for _d in range(1, K):
                 ck2 = self._beam_candidates(zk2, gg2, 1, cyclic_k=False, nodes=nodes, include_goal=False)[0][:, 0]
-                out2 = self.om(zk2, ck2)
+                out2 = self._query_om(zk2, ck2)
                 self.om_rows += len(ck2)
                 run2, total2, zk2, p2 = self._step_score(zk2, ck2, out2, gg2, run2)
                 k2 = torch.where(total2 < best2, torch.full_like(k2, _d), k2)
@@ -914,7 +1002,7 @@ class CommandPlanner:
             g_exp = gf[:, None].expand(B * cur_w, branch_d, D).reshape(B * cur_w * branch_d, D)
             run_exp = run.reshape(B * cur_w, 1).expand(B * cur_w, branch_d).reshape(B * cur_w * branch_d)
 
-            out = self.om(z_exp, ck_flat)
+            out = self._query_om(z_exp, ck_flat)
             self.om_rows += B * cur_w * branch_d
             new_run, total, new_z, p = self._step_score(z_exp, ck_flat, out, g_exp, run_exp)
 
@@ -1016,7 +1104,7 @@ class CommandPlanner:
         self.calls += 1
         B, K, D = z.size(0), c.n_hops, z.size(1)
         if (c.p_direct > 0.0 or c.goal_snap) and not c.score.startswith('commanded'):
-            out = self.om(z, g)
+            out = self._query_om(z, g)
             self.om_rows += B
             p = self._eff_p(out)
             direct = p >= c.p_direct if c.p_direct > 0.0 else torch.zeros(B, dtype=torch.bool, device=z.device)
@@ -1052,7 +1140,7 @@ class HierAgent:
     monitor, revise, and log every real hop."""
 
     def __init__(self, lowlevel, controller, option_model, planner: CommandPlanner,
-                 fallback=None, uncertainty=None, proposal=None, pairs=None):
+                 fallback=None, uncertainty=None, proposal=None, pairs=None, route_pi=None):
         self.ll = lowlevel
         self.pi = controller
         self.om = option_model
@@ -1062,6 +1150,7 @@ class HierAgent:
         self.uncertainty = uncertainty
         self.proposal = proposal  # CommandProposal to feed planner commands back
         self.pairs = pairs  # PairPool: (state, command) where the search went
+        self.route_pi = route_pi  # upgraded controller for epistemic uncertainty routing
 
     def reset(self, B, device, oracle: torch.Tensor = None):
         self.B, self.dev = B, device
@@ -1084,7 +1173,7 @@ class HierAgent:
         self.prev_tail = None  # shifted previous-plan continuation for closed-loop MPC warm-starting
         self.has_prev = f(B, dtype=torch.bool)
         self.counts = {k: 0 for k in (
-            'plans', 'hops', 'direct', 'committed', 'tier_certified', 'tier_imagined', 'tier_search',
+            'plans', 'hops', 'direct', 'committed', 'routed', 'tier_certified', 'tier_imagined', 'tier_search',
             'arrived', 'timeout', 'surprise', 'uncertain')}
         if oracle is not None:  # where along the demo each command sits, vs the previous one
             self.demo_j = torch.zeros(B, dtype=torch.long, device=device)
@@ -1234,10 +1323,26 @@ class HierAgent:
             if self.fallback is None:
                 mode[:] = 0
             self.counts['tier_search'] += int((mode == 1).sum())
+            if self.route_pi is not None and (c.route_unc > 0.0 or c.route_p > 0.0 or c.route_random > 0.0):
+                routed = torch.zeros(len(idx), dtype=torch.bool, device=z.device)
+                if c.route_random > 0.0:
+                    routed = torch.rand(len(idx), device=z.device) < c.route_random
+                else:
+                    if c.route_p > 0.0:
+                        routed = routed | (p < c.route_p)
+                    if c.route_unc > 0.0:
+                        u_out = self.planner._query_om(z[idx], cmd)
+                        if 'unc' in u_out:
+                            routed = routed | (u_out['unc'] > c.route_unc)
+                routed = routed & (mode == 0)
+                mode[routed] = 2
+                self.counts['routed'] += int(routed.sum())
             self._start(idx, z, cmd, pred['landing'][:, 0], pred['tau'][:, 0], p, mode)
 
         a = torch.zeros(self.B, self.ll.action_dim, device=z.device)
-        for m, ctrl in ((0, self.pi), (1, self.fallback)):
+        for m, ctrl in ((0, self.pi), (1, self.fallback), (2, self.route_pi)):
+            if ctrl is None:
+                continue
             rows = self.active & (self.mode == m)
             if rows.any():
                 a[rows] = ctrl(window.select(rows), self.cmd[rows])
@@ -1432,3 +1537,19 @@ def imagined_episodes(lowlevel, agent, buffer, n, steps, gen=None, goal_k=(10, 4
     if return_traj:
         return rate, torch.stack(traj_z, 1), torch.stack(traj_u, 1)
     return rate
+
+
+@torch.no_grad()
+def propose_candidates(proposer, window, goal, generator):
+    """One anchor, fixed direct slot and seven exchangeable FM horizons."""
+    if len(goal) != 1 or proposer.k_max < 7:
+        raise ValueError('expected one anchor and at least seven horizons')
+    k = torch.randperm(proposer.k_max, generator=generator, device=generator.device)[:7].to(goal.device) + 1
+    proposed = proposer.sample(window.last.expand(7, -1), goal.expand(7, -1), k, gen=generator)
+    return torch.cat((goal, proposed)), torch.cat((k.new_zeros(1), k))
+
+
+@torch.no_grad()
+def score_candidates(planner, window, goal, commands):
+    """Score exactly the supplied one-hop pool, including duplicates."""
+    return planner.evaluate(window.last, goal, commands[None, :, None, :])

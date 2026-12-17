@@ -87,7 +87,9 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
     
     hop_idx = torch.zeros(B, dtype=torch.long, device=dev)
     hop_timer = torch.zeros(B, device=dev)
+    hop_unc = torch.zeros(B, device=dev)
     total_tau = torch.zeros(B, device=dev)
+    total_unc = torch.zeros(B, device=dev)
     chain_done = torch.zeros(B, dtype=torch.bool, device=dev)
     
     # Track per-hop statistics
@@ -95,6 +97,7 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
     landings = [torch.empty_like(window.last) for _ in range(K)]
     taus = [torch.full((B,), float(T_max), device=dev) for _ in range(K)]
     successes = [torch.zeros(B, dtype=torch.bool, device=dev) for _ in range(K)]
+    unc_list = [torch.zeros(B, device=dev) for _ in range(K)]
     
     start_states[0] = window.last.clone()
     w = window
@@ -109,6 +112,10 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
         curr_cmd = commands[hop_idx.clamp(max=K - 1), torch.arange(B, device=dev)]
         
         a = controller(w, curr_cmd)
+        if uncertainty is not None:
+            u = uncertainty(w.last, a)
+            hop_unc[active] += u[active]
+            total_unc[active] += u[active]
         w = lowlevel.step(w, a)
         
         hop_timer[active] += 1
@@ -125,10 +132,12 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
                 landings[k][i] = w.last[i]
                 taus[k][i] = hop_timer[i]
                 successes[k][i] = arrived[i]
+                unc_list[k][i] = hop_unc[i]
                 
                 if k + 1 < K:
                     hop_idx[i] = k + 1
                     hop_timer[i] = 0
+                    hop_unc[i] = 0.0
                     start_states[k + 1][i] = w.last[i]
                 else:
                     chain_done[i] = True
@@ -140,6 +149,7 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
             landings[k][unfin] = w.last[unfin]
             taus[k][unfin] = hop_timer[unfin].clamp(min=1.0)
             successes[k][unfin] = (w.last[unfin] - commands[k, unfin]).norm(dim=-1) < eps
+            unc_list[k][unfin] = hop_unc[unfin]
             
     final_landing = landings[K - 1]
     final_success = (final_landing - commands[K - 1]).norm(dim=-1) < eps
@@ -153,7 +163,7 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
             landing=landings[k],
             tau=taus[k],
             success=successes[k],
-            unc=torch.zeros(B, device=dev)
+            unc=unc_list[k],
         ))
         
     chained_hop = Hops(
@@ -162,7 +172,7 @@ def imagine_chain(lowlevel: LowLevel, controller, window: Window, commands: torc
         landing=final_landing,
         tau=total_tau,
         success=final_success,
-        unc=torch.zeros(B, device=dev)
+        unc=total_unc,
     )
     
     return chained_hop, single_hops
@@ -297,7 +307,7 @@ def generate_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandP
 @torch.no_grad()
 def generate_chained_hops(lowlevel, controller, buffer: LatentBuffer, proposal: CommandProposal,
                           n: int, T_max: int, eps: float, chain_len: int = 2, batch: int = 1024,
-                          gen=None, return_steps: bool = False):
+                          gen=None, return_steps: bool = False, uncertainty=None):
     """Generate chained multi-hop rollouts.
     
     Returns:
@@ -315,7 +325,8 @@ def generate_chained_hops(lowlevel, controller, buffer: LatentBuffer, proposal: 
         window, start = buffer.window(rows)
         commands = proposal.sample_chain(start, chain_len=chain_len, gen=gen)
         
-        ch, singles = imagine_chain(lowlevel, controller, window, commands, T_max, eps)
+        ch, singles = imagine_chain(lowlevel, controller, window, commands, T_max, eps,
+                                    uncertainty=uncertainty)
         ch.start_row = start
         
         chained_out = ch if chained_out is None else chained_out.cat(ch)

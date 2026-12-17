@@ -1,0 +1,31 @@
+{
+  "output_root": "phase1/cohort",
+  "split_manifest": "splits/pusht-v1.json",
+  "latents": "latents/pusht.pt",
+  "lewm": "quentinll/lewm-pusht",
+  "mse_heads": "runs/pusht/heads_s0.pt",
+  "flow_heads": "replication/heads_flow_pi_s0.pt",
+  "proposer": "runs/pusht/subgoal_fm_s0.pt",
+  "options": {
+    "stale": "replication/option_fm_s0.pt",
+    "adapted": "replication/option_flow_pi_T8_s0.pt"
+  },
+  "goal_offset": 150,
+  "budget_steps": 300,
+  "t_max_blocks": 8,
+  "eps": 10.21,
+  "pair_seed": 0,
+  "anchor_seed": 0,
+  "execution_seed": 0,
+  "proposal_seed": 0,
+  "continuation_seed": 0,
+  "radius": 12.0,
+  "device": "cuda",
+  "n_anchors": 200,
+  "hier_batch": 96,
+  "near_threshold": 15.0,
+  "design_seed": 145,
+  "allocation_seed": 902,
+  "time_seed": 63,
+  "hier_seed": 24
+}

@@ -8,8 +8,8 @@ registered with reaches_encoder=False.
 
 import torch
 
-from leom.distance import hop_qrl_step, hop_smdp_td_step
-from leom.heads import FlowMatchingSubgoalHead, FlowOptionModel
+from leom.distance import hop_model_bellman_step, hop_qrl_step, hop_smdp_td_step
+from leom.heads import FlowMatchingSubgoalHead, FlowOptionModel, ResidualOptionWrapper
 from leom.hops import Hops
 from leom.losses import option_loss
 from leom.metrics import auroc, reliability
@@ -32,26 +32,32 @@ def _om_loss(om, z0, command, landing, tau, success, keep, w_tau=0.1, gen=None):
 
 def option_step(om, opt, hops: Hops, idx, keep, w_tau=0.1,
                 chain_steps: list[Hops] | None = None, chain_idx=None,
-                w_chain: float = 0.0, gen=None):
+                w_chain: float = 0.0, gen=None, u_max: float = float('inf'),
+                reg_l2: float = 0.0):
     """Single-hop + optional compositional multi-hop supervision for O(z, c).
 
     When `chain_steps` (aligned list of K constituent `Hops`) and `w_chain > 0`
     are given, rolls `om` forward on its own detached predicted landings
     `z_hat_k` and supervises hop `k` from `z_hat_k`, training `O` to stay
-    accurate under multi-hop composition.
+    accurate under multi-hop composition while respecting `u_max` reliability masks.
     """
     h = hops.index(idx)
     loss, terms = _om_loss(om, h.z0, h.command, h.landing, h.tau, h.success, keep[idx], w_tau, gen=gen)
+    if reg_l2 > 0.0 and isinstance(om, ResidualOptionWrapper):
+        l_reg = om.delta(h.z0, h.command).pow(2).mean()
+        loss = loss + reg_l2 * l_reg
+        terms['res'] = l_reg
     if chain_steps and chain_idx is not None and w_chain > 0.0 and len(chain_steps) >= 2:
         c0 = chain_steps[0].index(chain_idx)
+        cum_keep = label_mask(c0, u_max)
         with torch.no_grad():
             z_hat = om(c0.z0, c0.command)['landing'].detach()
         chain_loss = z_hat.new_zeros(())
         n_terms = 0
-        all_keep = torch.ones(len(chain_idx), dtype=torch.bool, device=z_hat.device)
         for k in range(1, len(chain_steps)):
             ck = chain_steps[k].index(chain_idx)
-            lk, _ = _om_loss(om, z_hat, ck.command, ck.landing, ck.tau, ck.success, all_keep, w_tau, gen=gen)
+            cum_keep = cum_keep & label_mask(ck, u_max)
+            lk, _ = _om_loss(om, z_hat, ck.command, ck.landing, ck.tau, ck.success, cum_keep, w_tau, gen=gen)
             chain_loss = chain_loss + lk
             n_terms += 1
             if k + 1 < len(chain_steps):
@@ -106,6 +112,28 @@ def dH_smdp_step(head, target_head, opt, hops: Hops, idx, buffer, eps: float,
         head, target_head, hops.index(idx), buffer, eps, gen,
         chained=c_sub, expectile=expectile, gamma=gamma,
         p_land=p_land, p_cmd=p_cmd, p_future=p_future,
+    )
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+    opt.step()
+    with torch.no_grad():
+        for p, q in zip(head.parameters(), target_head.parameters()):
+            q.lerp_(p, tau_ema)
+    return {f'dH_{k}': v for k, v in stats.items()}
+
+
+def dH_model_bellman_step(head, target_head, om, opt, hops: Hops, idx, buffer, eps: float,
+                          proposer=None, gen=None, keep: torch.Tensor | None = None,
+                          tau_ema: float = 0.005, **bellman_kw):
+    """Model-based SMDP Bellman optimality update for d_H through frozen O(z, c)."""
+    if keep is not None:
+        valid = idx[keep[idx]]
+        if len(valid) > 0:
+            idx = valid
+    loss, stats = hop_model_bellman_step(
+        head, target_head, om, hops.index(idx), buffer, eps,
+        proposer=proposer, gen=gen, **bellman_kw,
     )
     opt.zero_grad(set_to_none=True)
     loss.backward()
@@ -178,16 +206,18 @@ def subgoal_adapt_step(proposer, opt, om, cost_fn, hops: Hops, keep: torch.Tenso
                        traj_pool: ImaginedTrajPool | None = None,
                        u_max: float = float('inf'),
                        off_frac: float = 0.4, traj_frac: float = 0.3,
+                       expert_frac: float = 0.0, planner=None,
                        p_gamma: float = 2.0, awr_beta: float = 2.0,
                        awr_w_tau: float = 0.5, awr_max: float = 10.0, gen=None):
     """Adapt the subgoal proposer in imagination to the current controller pi.
 
-    Mixes up to three controller-aligned sources:
+    Mixes up to four controller-aligned sources:
       1. Offline dataset triples weighted by p_om(z, target)^p_gamma (prunes
          demonstrator subgoals the current controller cannot execute).
       2. Hindsight triples from ImaginedTrajPool (guaranteed feasible under pi).
-      3. Successful reliable imagined hops weighted by controller-time progress
-         advantage exp((cost(z0, g) - cost(landing, g) - awr_w_tau * tau) / beta).
+      3. Successful reliable imagined hops weighted by controller-time progress advantage.
+      4. Option-planned expert iteration targets (when `planner` and `expert_frac > 0`):
+         distills the multi-hop option planner's best first subgoal c*(z, g).
     """
     dev = buf.device
     k_max = proposer.k_max
@@ -196,9 +226,11 @@ def subgoal_adapt_step(proposer, opt, om, cost_fn, hops: Hops, keep: torch.Tenso
     stats = {}
 
     has_traj = traj_pool is not None and len(traj_pool) > 0
+    has_exp = planner is not None and expert_frac > 0.0
     n_off = int(round(batch * off_frac))
     n_traj = int(round(batch * traj_frac)) if has_traj else 0
-    n_hop = max(0, batch - n_off - n_traj)
+    n_exp = int(round(batch * expert_frac)) if has_exp else 0
+    n_hop = max(0, batch - n_off - n_traj - n_exp)
 
     # 1. Option-filtered offline anchor
     if n_off > 0:
@@ -239,6 +271,34 @@ def subgoal_adapt_step(proposer, opt, om, cost_fn, hops: Hops, keep: torch.Tenso
                 kh = tauh.round().long().clamp(1, k_max)
                 zs.append(zh); gs.append(gh); ks.append(kh); tgts.append(lh); ws.append(wh)
                 stats['sg_hop_pos'] = (adv > 0).float().mean().item()
+
+    # 4. Option-planner expert iteration distillation (multihop c*(z, g))
+    if n_exp > 0:
+        if has_traj:
+            ze, ge, _, _, _ = traj_pool.sample_hindsight(n_exp, k_max, goal_max, u_max, gap, gen)
+        else:
+            ze, ge, _, _, _ = sample_subgoal_batch(buf, n_exp, k_max, goal_max, gen)
+        was_train = proposer.training
+        proposer.eval()
+        with torch.no_grad():
+            cmds_e, pred_e = planner.plan(ze, ge)
+            ce = cmds_e[:, 0]
+            pe = pred_e['p'][:, 0]
+            te = pred_e['tau'][:, 0]
+            le = pred_e['landing'][:, 0]
+            adv_e = cost_fn(ze, ge) - cost_fn(le, ge) - awr_w_tau * te
+            ok_e = (pe >= 0.5) & (adv_e > 0.0)
+            we = torch.where(
+                ok_e,
+                torch.exp((adv_e / max(awr_beta, 1e-4)).clamp(max=10.0)).clamp(max=awr_max),
+                torch.zeros_like(adv_e),
+            )
+        if was_train:
+            proposer.train()
+        if we.sum() > 0:
+            ke = te.round().long().clamp(1, k_max)
+            zs.append(ze); gs.append(ge); ks.append(ke); tgts.append(ce); ws.append(we)
+            stats['sg_exp_keep'] = ok_e.float().mean().item()
 
     if not zs:
         return stats
@@ -311,11 +371,13 @@ def calibrate_option_ensemble(om, hops: Hops, batch: int = 4096) -> dict[str, fl
 
 
 def finetune_on_real_hops(om, opt, real: Hops, imagined: Hops | None = None,
-                          steps=200, batch=256, w_tau=0.1, real_frac=0.5, gen=None):
-    """Phase 3 component 5: executed hops correct the option model and
-    anchor the stage-2 labels; mixing in imagined hops keeps coverage."""
+                          steps=200, batch=256, w_tau=0.1, real_frac=0.5,
+                          reg_l2: float = 0.0, gen=None):
+    """Phase 3 component 5: executed hops correct the option model (or residual
+    adapter) and anchor stage-2 labels; mixing imagined hops preserves coverage."""
     keep_r = torch.ones(len(real), dtype=torch.bool, device=real.z0.device)
     stats = {}
+    targets = list(om.models) if (hasattr(om, 'models') and not isinstance(om, ResidualOptionWrapper)) else [om]
     for _ in range(steps):
         nr = batch if imagined is None else int(batch * real_frac)
         idx = torch.randint(len(real), (nr,), generator=gen).to(real.z0.device)
@@ -325,5 +387,6 @@ def finetune_on_real_hops(om, opt, real: Hops, imagined: Hops | None = None,
             h = h.cat(imagined.index(j))
             keep = torch.cat([keep, torch.ones(batch - nr, dtype=torch.bool, device=keep.device)])
         full = torch.arange(len(h), device=keep.device)
-        stats = option_step(om, opt, h, full, keep, w_tau)
+        for m in targets:
+            stats = option_step(m, opt, h, full, keep, w_tau, reg_l2=reg_l2)
     return stats

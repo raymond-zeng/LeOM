@@ -43,39 +43,36 @@ class HeadController(Controller):
         self.flow_temp = flow_temp
 
     @torch.no_grad()
-    def __call__(self, window, command):
+    def __call__(self, window, command, gen=None, noise=None):
         z = window.last
         if not isinstance(self.head, FlowActionHead):
             return self.head(z, command)
-        if self.n_samples <= 1 or self.ll is None:
-            return self.head.sample(z, command, steps=self.flow_steps, temp=self.flow_temp)
-        B = len(z)
+        opts = dict(steps=self.flow_steps, temp=self.flow_temp)
+        if gen is not None:
+            opts['gen'] = gen
         M = self.n_samples
-        if self.select_radius > 0.0:
-            near = (command - z).norm(dim=-1) < self.select_radius
-            if not near.any():
-                return self.head.sample(z, command, steps=self.flow_steps, temp=self.flow_temp)
-            out = self.head.sample(z, command, steps=self.flow_steps, temp=self.flow_temp)
-            idx = near.nonzero().squeeze(-1)
-            w_sub = window.select(idx)
-            z_sub, c_sub = z[idx], command[idx]
-            a_cand = self.head.sample(
-                z_sub.repeat_interleave(M, 0), c_sub.repeat_interleave(M, 0),
-                steps=self.flow_steps, temp=self.flow_temp,
-            )
-            z_next = self.ll.next(w_sub.repeat(M), a_cand)
-            d = (z_next - c_sub.repeat_interleave(M, 0)).norm(dim=-1).view(len(idx), M)
-            best = d.argmin(dim=1)
-            out[idx] = a_cand.view(len(idx), M, -1)[torch.arange(len(idx), device=z.device), best]
-            return out
-        a_cand = self.head.sample(
-            z.repeat_interleave(M, 0), command.repeat_interleave(M, 0),
-            steps=self.flow_steps, temp=self.flow_temp,
-        )
-        z_next = self.ll.next(window.repeat(M), a_cand)
-        d = (z_next - command.repeat_interleave(M, 0)).norm(dim=-1).view(B, M)
-        best = d.argmin(dim=1)
-        return a_cand.view(B, M, -1)[torch.arange(B, device=z.device), best]
+        # Explicit [lane, sample, action] noise keeps draw zero paired across radius gates.
+        def draws(rows, count=1):
+            return {} if noise is None else {'noise': noise[rows, :count].flatten(0, 1)}
+
+        if M <= 1 or self.ll is None:
+            return self.head.sample(z, command, **opts, **draws(slice(None)))
+        near = ((command - z).norm(dim=-1) < self.select_radius if self.select_radius > 0
+                else torch.ones(len(z), device=z.device, dtype=torch.bool))
+        if not near.any():
+            return self.head.sample(z, command, **opts, **draws(slice(None)))
+        idx = near.nonzero().flatten()
+        w = window.select(idx)
+        c = command[idx].repeat_interleave(M, 0)
+        candidates = self.head.sample(w.last.repeat_interleave(M, 0), c, **opts, **draws(idx, M))
+        distance = (self.ll.next(w.repeat(M), candidates) - c).norm(dim=-1).view(len(idx), M)
+        best = candidates.view(len(idx), M, -1)[torch.arange(len(idx), device=z.device), distance.argmin(1)]
+        if len(idx) == len(z):
+            return best
+        out = best.new_empty(len(z), best.shape[-1])
+        out[idx] = best
+        out[~near] = self.head.sample(z[~near], command[~near], **opts, **draws(~near))
+        return out
 
 
 class ModelCEMController(Controller):

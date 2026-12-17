@@ -99,9 +99,17 @@ certification tiers, revisions by trigger, and real-hop calibration.
 * **Loss-weight cap.** At most four tunable weights reach the encoder.
   `losses.LossRegistry.check_cap()` enforces it in every entry point; stage-2
   losses are registered as not reaching it.
-* **Data fractions** subsample whole episodes (`--frac`); 5% of episodes are
-  held out as validation for every metric. Pass the same `--frac` and `--seed`
-  to `evaluate` so the command bank and the NGC graph use only those episodes.
+* **Data fractions** subsample whole episodes. Downstream splits default to
+  `--split-seed 0` and 5% validation independently of `--seed`. Use
+  `--pair-seed 0` in evaluation to pair windows across training seeds.
+  For a reproducible partition, set DATASET_REVISION to the immutable source ID
+  and run `python -m scripts.make_split --task pusht --dataset-revision "$DATASET_REVISION" --out splits/pusht.json`.
+  Pass `--split-manifest splits/pusht.json` to encoding, training and evaluation.
+  Make a new manifest per fraction. Scratch backbone training without a manifest
+  still uses the whole dataset. With a manifest it restricts clips and action
+  statistics to training episodes, and encoding reads this policy from config.json.
+  Released backbone exposure remains unknown. Use fresh output paths for legacy
+  training runs whose optimizer states lack split identity.
 * **Stored data at test time.** The plan's planner stores nothing, but this one
   samples its command proposals from the training latents (a 192-dim vector per
   frame, not frames). `evaluate` reports `bank_rows` and `ngc_nodes` so the

@@ -252,20 +252,29 @@ class FlowActionHead(nn.Module):
         return per_sample.mean()
 
     def sample(self, z: torch.Tensor, g: torch.Tensor, steps: int | None = None,
-               temp: float | None = None, gen=None, chunk: int = 32768) -> torch.Tensor:
+               temp: float | None = None, gen=None, chunk: int = 32768, noise=None) -> torch.Tensor:
         steps = self.n_steps if steps is None else steps
         temp = self.temp if temp is None else temp
         if len(z) > chunk:
             return torch.cat([
-                self.sample(z[i:i + chunk], g[i:i + chunk], steps=steps, temp=temp, gen=gen, chunk=chunk)
+                self.sample(z[i:i + chunk], g[i:i + chunk], steps=steps, temp=temp, gen=gen, chunk=chunk,
+                            noise=None if noise is None else noise[i:i + chunk])
                 for i in range(0, len(z), chunk)
             ])
         B = z.size(0)
         h_cond = self._encode_cond(z, g)
         if temp == 0.0:
             a = torch.zeros((B, self.action_dim), device=z.device, dtype=z.dtype)
+        elif noise is not None:
+            a = noise * temp
         elif gen is not None:
-            a = torch.randn((B, self.action_dim), generator=gen, device=gen.device, dtype=z.dtype).to(z.device) * temp
+            # Match B=1 noise for paired branch execution. Normal RNG kernels
+            # can produce different prefixes for different request shapes.
+            first = torch.randn((1, self.action_dim), generator=gen, device=gen.device, dtype=z.dtype)
+            if B > 1:
+                rest = torch.randn((B - 1, self.action_dim), generator=gen, device=gen.device, dtype=z.dtype)
+                first = torch.cat((first, rest))
+            a = first.to(z.device) * temp
         else:
             a = torch.randn((B, self.action_dim), device=z.device, dtype=z.dtype) * temp
         dt = 1.0 / max(1, steps)
@@ -444,19 +453,22 @@ class FlowMatchingSubgoalHead(nn.Module):
 
     def sample(self, z: torch.Tensor, g: torch.Tensor, k: torch.Tensor,
                steps: int | None = None, temp: float | None = None,
-               gen=None, chunk: int = 32768) -> torch.Tensor:
+               gen=None, chunk: int = 32768, noise=None) -> torch.Tensor:
         steps = self.n_steps if steps is None else steps
         temp = self.temp if temp is None else temp
         if len(z) > chunk:
             return torch.cat([
                 self.sample(z[i:i + chunk], g[i:i + chunk], k[i:i + chunk],
-                            steps=steps, temp=temp, gen=gen, chunk=chunk)
+                            steps=steps, temp=temp, gen=gen, chunk=chunk,
+                            noise=None if noise is None else noise[i:i + chunk])
                 for i in range(0, len(z), chunk)
             ])
         B = z.size(0)
         anc = self.anchor(z, g, k)
         h_cond = self._encode_cond(z, g, k)
-        if gen is not None:
+        if noise is not None:
+            r = noise
+        elif gen is not None:
             r = torch.randn((B, self.latent_dim), generator=gen, device=gen.device, dtype=z.dtype).to(z.device)
         else:
             r = torch.randn((B, self.latent_dim), device=z.device, dtype=z.dtype)
@@ -725,19 +737,26 @@ class FlowOptionModel(nn.Module):
         return (z_rep + r * self.scale).view(B, M, self.latent_dim)
 
     def forward(self, z: torch.Tensor, c: torch.Tensor,
-                steps: int | None = None, temp: float | None = None) -> dict[str, torch.Tensor]:
+                steps: int | None = None, temp: float | None = None,
+                n_samples: int | None = None) -> dict[str, torch.Tensor]:
         h_cond = self._encode_cond(z, c)
         o = self.scalar_out(h_cond)
         tau = 1.0 + F.softplus(o[:, 0])
-        landings = self.sample_landings(z, c, n_samples=self.n_modes, steps=steps,
+        M = self.n_modes if n_samples is None else max(1, int(n_samples))
+        landings = self.sample_landings(z, c, n_samples=M, steps=steps,
                                         temp=temp, h_cond=h_cond)
-        mode_logits = z.new_zeros((z.size(0), self.n_modes))
+        mode_logits = z.new_zeros((z.size(0), M))
+        unc = (
+            (landings - landings.mean(1, keepdim=True)).pow(2).sum(-1).mean(1).sqrt()
+            if M > 1 else z.new_zeros(z.size(0))
+        )
         return {
-            'landings': landings,  # (B, K, D)
-            'mode_logits': mode_logits,  # (B, K)
+            'landings': landings,  # (B, M, D)
+            'mode_logits': mode_logits,  # (B, M)
             'landing': landings[:, 0],  # sharp on-manifold sample (never a blurred mode average)
             'tau': tau,
             'p_logit': o[:, 1],
+            'unc': unc,
         }
 
 
@@ -802,7 +821,8 @@ class OptionEnsemble(nn.Module):
         return self._calibrated(self._raw_forward(z, c))
 
     def fit_calibration(self, z: torch.Tensor, c: torch.Tensor, y: torch.Tensor,
-                        batch: int = 4096, steps: int = 300, lr: float = 0.05) -> dict[str, float]:
+                        batch: int = 4096, steps: int = 300, lr: float = 0.05, *,
+                        fit_uncertainty: bool = True) -> dict[str, float]:
         """Fit temperature, bias, and nonnegative epistemic shrinkage alpha on held-out hops."""
         raw_logits, uncs = [], []
         with torch.no_grad():
@@ -820,16 +840,66 @@ class OptionEnsemble(nn.Module):
         opt = torch.optim.Adam([log_scale, bias, raw_alpha], lr=lr)
         for _ in range(steps):
             opt.zero_grad()
-            cal_logit = logits * log_scale.exp() + bias - F.softplus(raw_alpha) * unc
+            cal_logit = logits * log_scale.exp() + bias
+            if fit_uncertainty:
+                cal_logit = cal_logit - F.softplus(raw_alpha) * unc
             loss = F.binary_cross_entropy_with_logits(cal_logit, target) + 1e-4 * (log_scale.pow(2) + bias.pow(2))
             loss.backward()
             opt.step()
         with torch.no_grad():
             self.logit_scale.copy_(log_scale.exp().detach())
             self.logit_bias.copy_(bias.detach())
-            self.unc_alpha.copy_(F.softplus(raw_alpha).detach())
+            self.unc_alpha.copy_(F.softplus(raw_alpha).detach() if fit_uncertainty else 0.)
         return {
             'cal_scale': float(self.logit_scale),
             'cal_bias': float(self.logit_bias),
             'cal_alpha': float(self.unc_alpha),
         }
+
+
+class ResidualOptionWrapper(nn.Module):
+    """Lightweight residual delta over a frozen option model for online real-hop grounding."""
+
+    def __init__(self, base: nn.Module, hidden: int = 256):
+        super().__init__()
+        self.base = base.eval()
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        self.latent_dim = base.latent_dim
+        self.n_modes = getattr(base, 'n_modes', 1)
+        self.trunk = nn.Sequential(
+            nn.Linear(3 * self.latent_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+        )
+        self.head = nn.Linear(hidden, self.latent_dim + 2)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def delta(self, z: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        return self.head(self.trunk(torch.cat([z, c, c - z], dim=-1)))
+
+    def forward(self, z: torch.Tensor, c: torch.Tensor, chunk: int = 16384) -> dict[str, torch.Tensor]:
+        if len(z) > chunk and not torch.is_grad_enabled():
+            first = self.forward(z[:chunk], c[:chunk], chunk=chunk)
+            out = {k: v.new_empty((len(z), *v.shape[1:])) for k, v in first.items()}
+            for k, v in first.items():
+                out[k][:chunk] = v
+            for i in range(chunk, len(z), chunk):
+                sub = self.forward(z[i:i + chunk], c[i:i + chunk], chunk=chunk)
+                for k, v in sub.items():
+                    out[k][i:i + chunk] = v
+            return out
+        with torch.no_grad():
+            out = dict(self.base(z, c))
+        d = self.delta(z, c)
+        dl, dt, dp = d[:, :self.latent_dim], d[:, self.latent_dim], d[:, self.latent_dim + 1]
+        out['landing'] = out['landing'] + dl
+        if 'landings' in out:
+            out['landings'] = out['landings'] + dl[:, None]
+        out['tau'] = (out['tau'] + dt).clamp(min=1.0)
+        out['p_logit'] = out['p_logit'] + dp
+        return out

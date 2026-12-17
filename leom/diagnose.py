@@ -13,6 +13,7 @@ import json
 
 import torch
 
+from leom.data import add_split_args, resolve_split
 from leom.common import CSVLog, fmt, pick_device, results_dir, seed_all
 from leom.data import LatentBuffer
 from leom.lowlevel import load_lewm
@@ -51,11 +52,13 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
     ap.add_argument('--tag', default='')
+    add_split_args(ap, add_frac=True)
     args = ap.parse_args()
+    split_kw = resolve_split(args)
     gen = seed_all(args.seed)
     dev = pick_device(args.device)
-    train = LatentBuffer.load(args.latents, dev, 'train', seed=args.seed)
-    val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    train = LatentBuffer.load(args.latents, dev, 'train', **split_kw)
+    val = LatentBuffer.load(args.latents, dev, 'val', **split_kw)
     ll = load_lewm(args.lewm, TASKS[args.task]['frameskip'], dev) if args.lewm else None
     out = diagnose(ll, train, val, args.probe_key or TASKS[args.task]['probe'], gen)
     print(fmt(out))

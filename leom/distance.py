@@ -15,6 +15,7 @@ import copy
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from leom.hops import Hops
 from leom.losses import hilbert_loss, qrl_loss, smdp_td_loss
@@ -133,6 +134,111 @@ def hop_smdp_td_step(head, target_head, hops: Hops, buffer, eps: float, gen=None
 
     return smdp_td_loss(head, target_head, z0, land, tau, g, is_goal,
                         expectile=expectile, gamma=gamma)
+
+
+def hop_model_bellman_step(head, target_head, om, hops: Hops, buffer, eps: float,
+                           proposer=None, gen=None, gamma: float = 0.99,
+                           n_cands: int = 16, fail_penalty: float = 1.0,
+                           softmin_temp: float = 0.0, expectile: float = 0.5,
+                           res_l2: float = 1e-3, p_future: float = 0.40,
+                           p_land: float = 0.15, future_p: float = 0.05):
+    """Model-based SMDP Bellman optimality backup through the frozen option model O(z, c).
+
+    Eliminates the off-policy random-hop bias of `hop_smdp_td_step`: for each `(z0, g)` anchor
+    pair, samples `n_cands` goal-directed options `c_i` (goal + proposer/interpolated/pool
+    waypoints), queries `om(z0, c_i)` to predict `(landing_i, tau_i, p_i)`, and backs up
+    min_i [ (1 - gamma^tau_i)/(1 - gamma) - fail_penalty * log(p_i) + gamma^tau_i * I_not_goal * d_H(land_i, g) ].
+    """
+    z0, cmd, land, ok = hops.z0, hops.command, hops.landing, hops.success
+    srow = hops.start_row
+    B, D = z0.shape
+    dev = z0.device
+    g_dev = gen.device if gen is not None else dev
+    u = torch.rand(B, generator=gen, device=g_dev).to(dev)
+
+    g = buffer.z[buffer.random_rows(B, gen)]
+    if p_future > 0.0 and srow is not None:
+        m_fut = (u < p_future) & (srow >= 0)
+        if m_fut.any():
+            idx_f = m_fut.nonzero().squeeze(-1)
+            k_fut = torch.distributions.Geometric(probs=torch.tensor(future_p)).sample((len(idx_f),)).long().to(dev) + 1
+            f_rows = buffer.future(srow[idx_f], k_fut)
+            g = g.clone()
+            g[idx_f] = buffer.z[f_rows]
+
+    moved = (land - z0).norm(dim=-1) > 1e-3
+    m_land = (u >= p_future) & (u < p_future + p_land) & moved
+    if m_land.any():
+        use_cmd = (torch.rand(B, generator=gen, device=g_dev).to(dev) < 0.5) & ok
+        h_goal = torch.where(use_cmd[:, None], cmd, land)
+        g = torch.where(m_land[:, None], h_goal, g)
+
+    M = max(2, int(n_cands))
+    std = buffer.latent_std().clamp(min=1e-3)
+    with torch.no_grad():
+        parts = [g[:, None], cmd[:, None]]  # direct goal + on-policy pool command
+        n_rem = M - 2
+        if n_rem > 0:
+            if proposer is not None:
+                z_rep = z0[:, None].expand(B, n_rem, D).reshape(B * n_rem, D)
+                g_rep = g[:, None].expand(B, n_rem, D).reshape(B * n_rem, D)
+                k = torch.randint(1, proposer.k_max + 1, (B * n_rem,), generator=gen, device=g_dev).to(dev)
+                if hasattr(proposer, 'sample'):
+                    c_prop = proposer.sample(z_rep, g_rep, k)
+                else:
+                    c_prop = proposer(z_rep, g_rep, k)
+                parts.append(c_prop.view(B, n_rem, D))
+            else:
+                alphas = torch.linspace(0.15, 0.85, n_rem, device=dev).view(1, n_rem, 1)
+                c_interp = z0[:, None] + alphas * (g - z0)[:, None]
+                noise = torch.randn((B, n_rem, D), generator=gen, device=g_dev).to(dev) * (0.15 * std)
+                parts.append(c_interp + noise)
+        cands = torch.cat(parts, dim=1)  # (B, M, D)
+        z_flat = z0[:, None].expand(B, M, D).reshape(B * M, D)
+        g_flat = g[:, None].expand(B, M, D).reshape(B * M, D)
+        c_flat = cands.reshape(B * M, D)
+        out = om(z_flat, c_flat)
+        land_i = out['landing']
+        tau_i = out['tau'].clamp(min=1.0)
+        p_i = torch.sigmoid(out['p_logit']).clamp(min=1e-4)
+        g_tau = gamma ** tau_i
+        step_cost = (1.0 - g_tau) / (1.0 - gamma)
+        if fail_penalty > 0.0:
+            step_cost = step_cost - fail_penalty * torch.log(p_i)
+        is_goal = (land_i - g_flat).norm(dim=-1) < eps
+        v_next = target_head(land_i, g_flat)
+        cand_d = (step_cost + g_tau * (1.0 - is_goal.float()) * v_next).view(B, M)
+        if softmin_temp > 0.0:
+            target_d = -softmin_temp * torch.logsumexp(-cand_d / softmin_temp, dim=1)
+        else:
+            target_d = cand_d.min(dim=1).values
+        already = (z0 - g).norm(dim=-1) < eps
+        max_d = 0.99 / (1.0 - gamma)
+        target_d = torch.where(already, torch.zeros_like(target_d), target_d).clamp(0.0, max_d)
+
+    pred_d = head(z0, g)
+    if expectile != 0.5:
+        adv = (-target_d) - (-pred_d)
+        w = torch.where(adv > 0, expectile, 1.0 - expectile)
+        loss = (w * adv.square()).mean()
+    else:
+        loss = F.smooth_l1_loss(pred_d, target_d, beta=2.0)
+
+    res_norm = 0.0
+    if res_l2 > 0.0 and hasattr(head, 'delta'):
+        d_res = head.delta(z0, g)
+        a_err = F.softplus(head.raw_base_scale) - 1.0
+        loss = loss + res_l2 * (d_res.pow(2).mean() + a_err.pow(2))
+        res_norm = float(d_res.abs().mean().item())
+
+    stats = {
+        'td_loss': float(loss.item()),
+        'd_mean': float(pred_d.mean().item()),
+        'd_target': float(target_d.mean().item()),
+    }
+    if res_l2 > 0.0 and hasattr(head, 'delta'):
+        stats['res_mean'] = res_norm
+    return loss, stats
 
 
 class HilbertTrainer:

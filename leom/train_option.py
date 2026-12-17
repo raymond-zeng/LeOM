@@ -25,6 +25,7 @@ from pathlib import Path
 
 import torch
 
+from leom.data import add_split_args, resolve_split, check_resume, split_identity
 from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_atomic, seed_all
 from leom.controller import Weakened, make_controller
 from leom.data import LatentBuffer
@@ -35,8 +36,9 @@ from leom.losses import LossRegistry, QRLDual
 from leom.lowlevel import load_lewm
 from leom.metrics import anchor_candidates, per_anchor_spearman, reliability
 from leom.planner import CommandPlanner, HierAgent, PlannerConfig, imagined_episodes
-from leom.stage2 import (ImaginedTrajPool, calibrate_option_ensemble, dH_smdp_step, dH_step,
-                         evaluate_option_model, label_mask, option_step, subgoal_adapt_step)
+from leom.stage2 import (ImaginedTrajPool, calibrate_option_ensemble, dH_model_bellman_step,
+                         dH_smdp_step, dH_step, evaluate_option_model, label_mask, option_step,
+                         subgoal_adapt_step)
 from leom.tasks import TASKS
 from leom.train_heads import load_heads
 from leom.train_subgoal import load_subgoal, subgoal_checkpoint
@@ -90,7 +92,7 @@ def main():
     ap.add_argument('--lewm')
     ap.add_argument('--out', required=True)
     ap.add_argument('--init', help='option checkpoint to start from (controller swap)')
-    ap.add_argument('--frac', type=float, default=1.0)
+    ap.add_argument('--frac', type=float, default=None)
     # controller
     ap.add_argument('--controller', default='head', choices=('head', 'cem', 'head+cem', 'weak'))
     ap.add_argument('--weak-cap', type=float, default=None, help='max per-step action norm (normalised)')
@@ -142,6 +144,8 @@ def main():
     ap.add_argument('--subgoal-lr', type=float, default=1e-4)
     ap.add_argument('--subgoal-off-frac', type=float, default=0.4)
     ap.add_argument('--subgoal-traj-frac', type=float, default=0.3)
+    ap.add_argument('--subgoal-expert-frac', type=float, default=0.0,
+                    help='fraction of option-planner expert-iteration targets distilled into proposer')
     ap.add_argument('--subgoal-p-gamma', type=float, default=2.0)
     ap.add_argument('--subgoal-awr-beta', type=float, default=2.0)
     ap.add_argument('--subgoal-goal-max', type=int, default=40)
@@ -163,16 +167,24 @@ def main():
     ap.add_argument('--qrl-margin', type=float, default=200.0)
     ap.add_argument('--dH-kind', default='qmet', choices=('qmet', 'residual'),
                     help='qmet: standalone QuasimetricHead; residual: frozen Hilbert base + directed QuasimetricHead residual')
-    ap.add_argument('--dH-loss', default='qrl', choices=('qrl', 'smdp_td'),
-                    help='objective for controller-time quasimetric d_H: qrl or smdp_td (expectile option-Bellman TD)')
+    ap.add_argument('--dH-loss', default='qrl', choices=('qrl', 'smdp_td', 'model_bellman'),
+                    help='objective for controller-time quasimetric d_H: qrl, smdp_td, or model_bellman')
     ap.add_argument('--dH-expectile', type=float, default=0.8,
                     help='expectile tau for --dH-loss smdp_td (upper expectile on V = -d_H)')
     ap.add_argument('--dH-gamma', type=float, default=0.99,
-                    help='per-step discount factor for --dH-loss smdp_td')
+                    help='per-step discount factor for --dH-loss smdp_td / model_bellman')
     ap.add_argument('--dH-tau-ema', type=float, default=0.005,
-                    help='target EMA rate for --dH-loss smdp_td')
+                    help='target EMA rate for --dH-loss smdp_td / model_bellman')
     ap.add_argument('--dH-p-future', type=float, default=0.25,
-                    help='trajectory-future goal fraction in --dH-loss smdp_td')
+                    help='trajectory-future goal fraction in --dH-loss smdp_td / model_bellman')
+    ap.add_argument('--dH-bellman-cands', type=int, default=16,
+                    help='candidate options per anchor in --dH-loss model_bellman')
+    ap.add_argument('--dH-bellman-temp', type=float, default=0.0,
+                    help='softmin temperature in --dH-loss model_bellman (0: hard min)')
+    ap.add_argument('--dH-fail-penalty', type=float, default=1.0,
+                    help='-fail_penalty * log p risk term in --dH-loss model_bellman')
+    ap.add_argument('--dH-res-l2', type=float, default=1e-3,
+                    help='L2 shrinkage weight on ResidualQuasimetricHead delta in --dH-loss model_bellman')
     ap.add_argument('--ensemble', type=int, default=1,
                     help='number of bootstrapped OptionModels in OptionEnsemble')
     ap.add_argument('--bootstrap-frac', type=float, default=0.75,
@@ -182,13 +194,15 @@ def main():
     ap.add_argument('--ngc', action='store_true', help='include NGC in the ladder eval')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
+    add_split_args(ap)
     args = ap.parse_args()
+    split_kw = resolve_split(args)
 
     gen = seed_all(args.seed)
     dev = pick_device(args.device)
     task = TASKS[args.task]
-    buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
-    val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    buf = LatentBuffer.load(args.latents, dev, 'train', **split_kw)
+    val = LatentBuffer.load(args.latents, dev, 'val', **split_kw)
     ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
     heads, _ = load_heads(args.heads, dev)
     eps = args.eps or buf.default_eps()
@@ -243,7 +257,7 @@ def main():
     opt_dH = torch.optim.AdamW(dH.parameters(), lr=args.lr, weight_decay=1e-4)
     dual = QRLDual().to(dev)
     dual_opt = torch.optim.Adam(dual.parameters(), lr=1e-2)
-    dH_target = copy.deepcopy(dH).requires_grad_(False) if args.dH_loss == 'smdp_td' else None
+    dH_target = copy.deepcopy(dH).requires_grad_(False) if args.dH_loss in ('smdp_td', 'model_bellman') else None
     margin = args.qrl_margin
 
     if args.adapt_subgoal and not args.subgoal:
@@ -307,6 +321,7 @@ def main():
     pools, chained_pools, chain_steps_pools, step, u_max, start = [], [], [], 0, float('inf'), 1
     if state_path.exists():  # rerun after a timed-out job: continue after the last round
         st = torch.load(state_path, map_location=dev, weights_only=True)
+        check_resume(st, args)
         for k, m in parts.items():
             if k in st:
                 m.load_state_dict(st[k])
@@ -346,6 +361,7 @@ def main():
             new_chained, new_steps = generate_chained_hops(
                 ll, pi, buf, proposal, args.chained_hops, T, eps,
                 chain_len=args.chain_len, gen=gen, return_steps=need_steps,
+                uncertainty=unc,
             )
             chained_pools = (chained_pools + [new_chained])[-args.keep_pools:]
             chained_hops = chained_pools[0]
@@ -382,14 +398,22 @@ def main():
                     idx_e = mp[torch.randint(len(mp), (args.batch,), generator=gen).to(dev)]
                     st_e = option_step(m_e, opt_e, hops, idx_e, keep, args.w_tau,
                                        chain_steps=chain_steps, chain_idx=ch_idx,
-                                       w_chain=args.om_chain_weight, gen=gen)
+                                       w_chain=args.om_chain_weight, gen=gen, u_max=u_max)
                     if e == 0:
                         st = st_e
             else:
                 st = option_step(om, opt_om, hops, idx, keep, args.w_tau,
                                  chain_steps=chain_steps, chain_idx=ch_idx,
-                                 w_chain=args.om_chain_weight, gen=gen)
-            if args.dH_loss == 'smdp_td':
+                                 w_chain=args.om_chain_weight, gen=gen, u_max=u_max)
+            if args.dH_loss == 'model_bellman':
+                st.update(dH_model_bellman_step(
+                    dH, dH_target, om, opt_dH, hops, idx, buf, eps,
+                    proposer=proposer, gen=gen, keep=keep, tau_ema=args.dH_tau_ema,
+                    gamma=args.dH_gamma, n_cands=args.dH_bellman_cands,
+                    fail_penalty=args.dH_fail_penalty, softmin_temp=args.dH_bellman_temp,
+                    res_l2=args.dH_res_l2, p_future=args.dH_p_future,
+                ))
+            elif args.dH_loss == 'smdp_td':
                 st.update(dH_smdp_step(
                     dH, dH_target, opt_dH, hops, idx, buf, eps, gen,
                     chained=chained_hops, chained_idx=ch_idx, keep=keep,
@@ -420,6 +444,7 @@ def main():
                     batch=min(args.batch, 512), goal_max=args.subgoal_goal_max,
                     traj_pool=traj_pool, u_max=u_max,
                     off_frac=args.subgoal_off_frac, traj_frac=args.subgoal_traj_frac,
+                    expert_frac=args.subgoal_expert_frac, planner=planner,
                     p_gamma=args.subgoal_p_gamma, awr_beta=args.subgoal_awr_beta, gen=gen,
                 )
             proposer.eval()
@@ -459,7 +484,7 @@ def main():
             save_atomic(sg_ck, subgoal_out)
             save_atomic(sg_ck, subgoal_out.with_name(f'{subgoal_out.stem}.round{rnd}.pt'))
         save_atomic({'z': pairs.z, 'a': pairs.a, 'c': pairs.c}, out.with_suffix('.pairs.pt'))
-        save_atomic({'step': step, 'round': rnd, 'u_max': u_max, 'gen': gen.get_state(),
+        save_atomic({'split_identity': split_identity(args), 'step': step, 'round': rnd, 'u_max': u_max, 'gen': gen.get_state(),
                      **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 

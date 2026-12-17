@@ -17,6 +17,7 @@ from pathlib import Path
 
 import torch
 
+from leom.data import add_split_args, resolve_split
 from leom.data import LatentBuffer
 from leom.distance import make_cost
 from leom.metrics import anchor_candidates, per_anchor_spearman
@@ -43,10 +44,12 @@ def main():
     ap.add_argument('--n-cand', type=int, default=32)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--out')
+    add_split_args(ap, add_frac=True)
     args = ap.parse_args()
+    split_kw = resolve_split(args)
 
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
-    val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    val = LatentBuffer.load(args.latents, dev, 'val', **split_kw)
     gen = torch.Generator().manual_seed(args.seed)
     rows, cand, offs = anchor_candidates(val, args.n_anchor, args.n_cand, gen=gen)
     za = val.z[rows].repeat_interleave(args.n_cand, 0)

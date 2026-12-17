@@ -31,6 +31,7 @@ from pathlib import Path
 
 import torch
 
+from leom.data import add_split_args, resolve_split, check_resume, split_identity
 from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_atomic, seed_all
 from leom.controller import HeadController
 from leom.data import EPS_SCALE, LatentBuffer
@@ -151,7 +152,7 @@ def main():
     ap.add_argument('--lewm', help='defaults to the task checkpoint')
     ap.add_argument('--out', required=True)
     ap.add_argument('--heads', default=','.join(ALL_HEADS))
-    ap.add_argument('--frac', type=float, default=1.0, help='data fraction (episodes)')
+    ap.add_argument('--frac', type=float, default=None, help='data fraction (episodes)')
     ap.add_argument('--steps', type=int, default=50_000)
     ap.add_argument('--batch', type=int, default=1024)
     ap.add_argument('--lr', type=float, default=3e-4)
@@ -179,13 +180,15 @@ def main():
     ap.add_argument('--eval-every', type=int, default=5000)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
+    add_split_args(ap)
     args = ap.parse_args()
+    split_kw = resolve_split(args)
 
     gen = seed_all(args.seed)
     dev = pick_device(args.device)
     task = TASKS[args.task]
-    buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
-    val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    buf = LatentBuffer.load(args.latents, dev, 'train', **split_kw)
+    val = LatentBuffer.load(args.latents, dev, 'val', **split_kw)
     ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
     D, A = buf.latent_dim, buf.block_dim
     names = args.heads.split(',')
@@ -236,6 +239,7 @@ def main():
     start = 1
     if state_path.exists():  # rerun after a timed-out job: continue from the last eval
         st = torch.load(state_path, map_location=dev, weights_only=True)
+        check_resume(st, args)
         for k, m in parts.items():
             m.load_state_dict(st[k])
         gen.set_state(st['gen'])
@@ -324,7 +328,7 @@ def main():
             }
             save_atomic(ck, out)  # latest, read by later stages
             save_atomic(ck, out.with_name(f'{out.stem}.step{step}.pt'))  # kept
-            save_atomic({'step': step, 'gen': gen.get_state(),
+            save_atomic({'split_identity': split_identity(args), 'step': step, 'gen': gen.get_state(),
                          **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 

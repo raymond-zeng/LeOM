@@ -28,10 +28,12 @@ import time
 import numpy as np
 import torch
 
+from leom.data import add_split_args, resolve_split, read_manifest, verify_population
 from leom.common import CSVLog, fmt, pick_device, results_dir, seed_all
 from leom.controller import HeadController, HomingFinisher, ModelCEMController, Weakened, make_controller
 from leom.data import LatentBuffer, episode_split
 from leom.distance import make_cost
+from leom.heads import ResidualOptionWrapper
 from leom.lowlevel import Window, load_lewm
 from leom.planner import CommandPlanner, FlatAgent, HierAgent, OracleAgent, ProposerAgent, PlannerConfig
 from leom.stage2 import finetune_on_real_hops
@@ -58,6 +60,16 @@ def make_fallback(lowlevel, pi, controller='head', no_fallback=False, strong=Fal
         return ModelCEMController(lowlevel, proposal=seed, act_filter=pi.apply, **kw), 'handicapped'
     seed = None if controller == 'cem' else pi
     return ModelCEMController(lowlevel, proposal=seed, **kw), 'unhandicapped' if isinstance(pi, Weakened) else 'search'
+
+
+def _maybe_weaken(ctrl, args, buf):
+    if ctrl is not None and (args.weak_cap is not None or args.weak_disable or args.weak_aniso_scale < 1.0):
+        dims = [int(d) for d in args.weak_disable.split(',') if d]
+        return Weakened(ctrl, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
+                        buf.action_mean, buf.action_std,
+                        aniso_dim=args.weak_aniso_dim, aniso_scale=args.weak_aniso_scale,
+                        aniso_sign=args.weak_aniso_sign)
+    return ctrl
 
 
 class LatentPolicy:
@@ -191,7 +203,7 @@ def displace_pusht(envpool, magnitude, rng):
         u._set_state(st)
 
 
-def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=1.0):
+def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=1.0, *, split_seed=0, manifest=None):
     """Sample start states strictly from held-out validation episodes (default),
     or across all episodes if split='all'."""
     names = set(dataset.column_names) | set(getattr(dataset, '_schema_names', ()))
@@ -199,11 +211,14 @@ def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=
     ep = np.asarray(dataset.get_col_data(col))
     step = np.asarray(dataset.get_col_data('step_idx'))
     ids, inv = np.unique(ep, return_inverse=True)
+    if manifest is not None:
+        m = read_manifest(manifest, frac=frac, val_frac=val_frac, split_seed=split_seed)
+        verify_population(m, ep, step)
     length = np.zeros(len(ids), dtype=int)
     np.maximum.at(length, inv, step + 1)
 
     if split in ('val', 'train'):
-        sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=0)
+        sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=split_seed)
         target_ids = set(sp.val if split == 'val' else sp.train)
         in_split = np.isin(ep, list(target_ids))
         valid = np.nonzero(in_split & (step <= length[inv] - goal_offset - 1))[0]
@@ -217,9 +232,10 @@ def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=
     return ep[pick].tolist(), step[pick].tolist()
 
 
-def cross_episode_pairs(dataset, n, seed, split='val', val_frac=0.05, frac=1.0, min_rem=1):
+def cross_episode_pairs(dataset, n, seed, split='val', val_frac=0.05, frac=1.0, min_rem=1, *, split_seed=0, manifest=None):
     """Sample (init, goal) pairs from distinct episodes within the target split."""
-    ep_init, step_init = eval_starts(dataset, n, min_rem, seed, split=split, val_frac=val_frac, frac=frac)
+    ep_init, step_init = eval_starts(dataset, n, min_rem, seed, split=split, val_frac=val_frac, frac=frac,
+                                      split_seed=split_seed, manifest=manifest)
     names = set(dataset.column_names) | set(getattr(dataset, '_schema_names', ()))
     col = 'episode_idx' if 'episode_idx' in names else 'ep_idx'
     ep = np.asarray(dataset.get_col_data(col))
@@ -228,7 +244,7 @@ def cross_episode_pairs(dataset, n, seed, split='val', val_frac=0.05, frac=1.0, 
     length = np.zeros(len(ids), dtype=int)
     np.maximum.at(length, inv, step + 1)
     if split in ('val', 'train'):
-        sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=0)
+        sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=split_seed)
         pool_mask = np.isin(ep, list(sp.val if split == 'val' else sp.train))
     else:
         pool_mask = np.ones(len(ep), dtype=bool)
@@ -305,7 +321,7 @@ def main():
     ap.add_argument('--lewm')
     ap.add_argument('--dataset')
     ap.add_argument('--latents', required=True, help='for action stats and the command bank')
-    ap.add_argument('--frac', type=float, default=1.0,
+    ap.add_argument('--frac', type=float, default=None,
                     help='data fraction the models were trained on; bank and NGC graph use the same episodes')
     ap.add_argument('--heads', help='train_heads checkpoint (pi, d_psi, hilbert)')
     ap.add_argument('--option', help='train_option checkpoint (or comma-separated ensemble)')
@@ -384,6 +400,20 @@ def main():
                     help='epistemic uncertainty penalty on OptionEnsemble out[unc] (0: off)')
     ap.add_argument('--p-lcb', type=float, default=PlannerConfig.p_lcb,
                     help='lower confidence bound multiplier on OptionEnsemble out[unc_p] (0: off)')
+    ap.add_argument('--om-samples', type=int, default=PlannerConfig.om_samples,
+                    help='FlowOptionModel landing samples per candidate for dispersion & risk scoring')
+    ap.add_argument('--cvar-alpha', type=float, default=PlannerConfig.cvar_alpha,
+                    help='0: mean terminal cost; in (0, 1]: upper-tail CVaR alpha over om-samples')
+    ap.add_argument('--route-mode', default='none', choices=('none', 'head+cem', 'cem', 'flow_m'),
+                    help='controller to escalate uncertain/low-p hops to')
+    ap.add_argument('--route-m', type=int, default=8,
+                    help='FlowActionHead best-of-M samples when --route-mode flow_m')
+    ap.add_argument('--route-unc', type=float, default=PlannerConfig.route_unc,
+                    help='escalate hop to --route-mode controller when unc >= threshold (0: off)')
+    ap.add_argument('--route-p', type=float, default=PlannerConfig.route_p,
+                    help='escalate hop to --route-mode controller when p_succ < threshold (0: off)')
+    ap.add_argument('--route-random', type=float, default=PlannerConfig.route_random,
+                    help='control: randomly escalate hops with probability q (0: off)')
     ap.add_argument('--commit', action='store_true',
                     help="execute the plan's hops in order; replan only on timeout, uncertainty or the plan's end")
     ap.add_argument('--samples', type=int, default=256)
@@ -426,10 +456,18 @@ def main():
     ap.add_argument('--displace', help='T:M, PushT only')
     ap.add_argument('--online-finetune', type=int, default=0,
                     help='fine-tune the option model on real hops every N plans')
+    ap.add_argument('--online-residual', action='store_true',
+                    help='freeze base option model and learn only a zero-init residual delta online')
+    ap.add_argument('--online-reg', type=float, default=1e-3,
+                    help='L2 shrinkage weight on ResidualOptionWrapper deltas during online finetuning')
+    ap.add_argument('--online-steps', type=int, default=50,
+                    help='gradient steps per --online-finetune trigger')
+    ap.add_argument('--online-lr', type=float, default=3e-4,
+                    help='learning rate for online option-model finetuning')
     ap.add_argument('--save-hops')
     ap.add_argument('--plan-seed', type=int,
                     help="reseed the agent's random draws (proposals, search) just before the rollout; "
-                         '--seed still picks the episodes and data split, so runs stay paired')
+                         '--pair-seed controls window sampling independently')
     ap.add_argument('--odom', help='train_odom checkpoint: turns on the homing finisher (once the latent is '
                                    'within --finish-radius of the goal, move the agent the displacement it still owes)')
     ap.add_argument('--finish-radius', type=float,
@@ -441,7 +479,10 @@ def main():
                     help='save a per-block, per-episode trace next to the episodes JSON (*.trace.npz)')
     ap.add_argument('--tag', default='')
     ap.add_argument('--device', default='auto')
+    add_split_args(ap)
+    ap.add_argument('--pair-seed', type=int)
     args = ap.parse_args()
+    split_kw = resolve_split(args, args.dataset or TASKS[args.task]['dataset'])
 
     if 'MUJOCO_GL' not in os.environ and torch.cuda.is_available():
         os.environ['MUJOCO_GL'] = 'egl'
@@ -453,7 +494,7 @@ def main():
     task = TASKS[args.task]
     ll = load_lewm(args.lewm or task['lewm'], task['frameskip'], dev)
     # same episode subset (and seed) the heads / option model were trained on
-    buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
+    buf = LatentBuffer.load(args.latents, dev, 'train', **split_kw)
     heads = load_heads(args.heads, dev)[0] if args.heads else {}
     om = dH = ocfg = None
     if args.option:
@@ -481,35 +522,36 @@ def main():
             args.controller, ll, heads.get('controller'),
             samples=args.cem_samples, iters=args.cem_iters or 2, horizon=args.cem_horizon,
         )
-    if pi is not None and (args.weak_cap is not None or args.weak_disable or args.weak_aniso_scale < 1.0):
-        dims = [int(d) for d in args.weak_disable.split(',') if d]
-        pi = Weakened(pi, buf.frameskip, buf.action.size(1), args.weak_cap, dims,
-                      buf.action_mean, buf.action_std,
-                      aniso_dim=args.weak_aniso_dim, aniso_scale=args.weak_aniso_scale,
-                      aniso_sign=args.weak_aniso_sign)
+    pi = _maybe_weaken(pi, args, buf)
     cost_gamma = ocfg.get('dH_gamma', 0.99) if (args.cost == 'dH_linear' and ocfg) else 0.99
     cost = make_cost(args.cost, heads, buf, gamma=cost_gamma) if args.method in ('hier', 'cem') else None
 
     reset_kw, finetune, agent, bank = {}, None, None, None
     dataset = swm.data.load_dataset(args.dataset or task['dataset'])
+    if args.pair_seed is None:
+        args.pair_seed = args.seed
     if args.cross_episode:
         if args.method == 'oracle' or (args.method == 'hier' and args.search == 'demo'):
             raise SystemExit('--cross-episode is incompatible with --method oracle / --search demo')
         episodes, starts, goal_episodes, goal_starts = cross_episode_pairs(
-            dataset, args.num_eval, args.seed, split=args.eval_split, val_frac=0.05,
-            frac=args.frac, min_rem=ll.frameskip)
+            dataset, args.num_eval, args.pair_seed, split=args.eval_split,
+            min_rem=ll.frameskip, **split_kw)
         eval_ds = CrossEpisodeDataset(dataset, episodes, starts, goal_episodes, goal_starts,
                                       frameskip=ll.frameskip)
         eval_eps, eval_starts_arg, eval_offset = list(range(len(episodes))), [0] * len(episodes), 1
     else:
-        episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.seed,
-                                       split=args.eval_split, val_frac=0.05, frac=args.frac)
+        episodes, starts = eval_starts(dataset, args.num_eval, args.goal_offset, args.pair_seed,
+                                       split=args.eval_split, **split_kw)
         goal_episodes, goal_starts = None, None
         eval_ds, eval_eps, eval_starts_arg, eval_offset = dataset, episodes, starts, args.goal_offset
     if args.method == 'hier':
+        if args.online_finetune and args.online_residual:
+            om = ResidualOptionWrapper(om).to(dev)
         cfg = PlannerConfig(n_hops=args.n_hops, samples=args.samples, score=args.score, p_min=args.p_min,
                             w_tau=args.w_tau, w_dist=args.w_dist, w_fail=args.w_fail,
                             w_unc=args.w_unc, p_lcb=args.p_lcb, commit=args.commit,
+                            om_samples=args.om_samples, cvar_alpha=args.cvar_alpha,
+                            route_unc=args.route_unc, route_p=args.route_p, route_random=args.route_random,
                             bank_sample=args.bank_sample, noise=args.noise, snap=args.snap,
                             mix_bank=args.mix_bank, beam_width=args.beam_width, beam_branch=args.beam_branch,
                             beam_root=args.beam_root, beam_div=args.beam_div,
@@ -540,13 +582,31 @@ def main():
         if args.weak_fallback and args.strong_fallback:
             raise SystemExit('--weak-fallback and --strong-fallback are opposites')
         fallback, fallback_kind = make_fallback(ll, pi, args.controller, args.no_fallback, args.strong_fallback)
+        route_pi = None
+        if args.route_mode != 'none':
+            if args.route_mode == 'flow_m':
+                if 'controller' not in heads:
+                    raise SystemExit('--route-mode flow_m needs --heads with a controller')
+                route_pi = HeadController(heads['controller'], lowlevel=ll,
+                                          n_samples=args.route_m, select_radius=0.0)
+                if not args.strong_fallback:
+                    route_pi = _maybe_weaken(route_pi, args, buf)
+            else:
+                if args.route_mode == 'head+cem' and 'controller' not in heads:
+                    raise SystemExit('--route-mode head+cem needs --heads with a controller')
+                extra = {'act_filter': pi.apply} if (isinstance(pi, Weakened) and not args.strong_fallback) else {}
+                route_pi = make_controller(
+                    args.route_mode, ll, heads.get('controller'),
+                    samples=args.cem_samples, iters=args.cem_iters or 2, horizon=args.cem_horizon, **extra,
+                )
         ens = heads.get('ensemble')
-        agent = HierAgent(ll, pi, om, planner, fallback,
+        agent = HierAgent(ll, pi, om, planner, fallback, route_pi=route_pi,
                           uncertainty=ens.disagreement if ens is not None else None)
         if args.search == 'demo':
             reset_kw = {'oracle': oracle_latents(ll, dataset, episodes, starts, args.goal_offset)}
         if args.online_finetune:
-            opt = torch.optim.AdamW(om.parameters(), lr=1e-4)
+            params = [p for p in om.parameters() if p.requires_grad]
+            opt = torch.optim.AdamW(params, lr=args.online_lr)
             seen = {'plans': 0}
 
             def finetune(ag):
@@ -554,7 +614,8 @@ def main():
                     seen['plans'] = ag.counts['plans']
                     om.train()
                     with torch.enable_grad():
-                        finetune_on_real_hops(om, opt, ag.real_hops(), steps=50, batch=256)
+                        finetune_on_real_hops(om, opt, ag.real_hops(), steps=args.online_steps,
+                                              batch=256, reg_l2=args.online_reg)
                     om.eval()
     elif args.method in ('proposer', 'proposer_only'):
         if not args.subgoal:
@@ -626,14 +687,19 @@ def main():
             'beam_width': args.beam_width if args.search == 'beam' else '',
             'beam_branch': args.beam_branch if args.search == 'beam' else '',
             'flow_steps': args.flow_steps, 'flow_temp': args.flow_temp,
-            'guide_scale': args.guide_scale, 'guide_every': args.guide_every}
+            'guide_scale': args.guide_scale, 'guide_every': args.guide_every,
+            'om_samples': args.om_samples, 'cvar_alpha': args.cvar_alpha,
+            'route_mode': args.route_mode, 'route_unc': args.route_unc,
+            'route_p': args.route_p, 'route_random': args.route_random,
+            'online_residual': int(args.online_residual)}
            if args.method == 'hier' else {}),
         'success_rate': float(res['success_rate']), 'eval_wall_s': wall, 'eps': eps,
         'predictor_rows': ll.calls, 'predictor_flops': ll.flops, 'frames_encoded': policy.encoded,
         # test-time memory: dataset latents the planner keeps (command bank), NGC graph nodes
         'bank_rows': len(bank) if (args.method == 'hier' and bank is not None) else 0,
         'ngc_nodes': len(cost.nodes) if hasattr(cost, 'nodes') else 0,
-        'eval_split': args.eval_split,
+        'eval_split': args.eval_split, 'pair_seed': args.pair_seed,
+        'split_seed': args.split_seed, 'split_sha256': args.split_sha256 or '',
         'cross_episode': int(args.cross_episode),
     }
     if args.plan_seed is not None:

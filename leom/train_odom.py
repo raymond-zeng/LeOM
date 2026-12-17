@@ -18,6 +18,7 @@ from pathlib import Path
 
 import torch
 
+from leom.data import add_split_args, resolve_split, check_resume, split_identity
 from leom.common import CSVLog, fmt, pick_device, results_dir, run_tag, save_atomic, seed_all
 from leom.data import LatentBuffer
 from leom.heads import OdometryHead
@@ -92,7 +93,7 @@ def main():
     ap.add_argument('--task', default='pusht', choices=sorted(TASKS))
     ap.add_argument('--latents', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--frac', type=float, default=1.0)
+    ap.add_argument('--frac', type=float, default=None)
     ap.add_argument('--steps', type=int, default=20000)
     ap.add_argument('--batch', type=int, default=2048)
     ap.add_argument('--lr', type=float, default=3e-4)
@@ -102,12 +103,14 @@ def main():
     ap.add_argument('--eval-every', type=int, default=2000)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
+    add_split_args(ap)
     args = ap.parse_args()
+    split_kw = resolve_split(args)
 
     gen = seed_all(args.seed)
     dev = pick_device(args.device)
-    buf = LatentBuffer.load(args.latents, dev, 'train', args.frac, seed=args.seed)
-    val = LatentBuffer.load(args.latents, dev, 'val', seed=args.seed)
+    buf = LatentBuffer.load(args.latents, dev, 'train', **split_kw)
+    val = LatentBuffer.load(args.latents, dev, 'val', **split_kw)
     cs, cs_val = raw_cumsum(buf), raw_cumsum(val)
     head = OdometryHead(buf.latent_dim, buf.action.size(1), args.hidden, args.depth).to(dev)
     opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -119,6 +122,7 @@ def main():
     start = 1
     if state_path.exists():
         st = torch.load(state_path, map_location=dev, weights_only=True)
+        check_resume(st, args)
         for k, m in parts.items():
             m.load_state_dict(st[k])
         gen.set_state(st['gen'])
@@ -151,7 +155,7 @@ def main():
                 'hidden': head.hidden, 'depth': head.depth, 'frameskip': buf.frameskip,
                 'step_max': step_max, 'k_max': args.k_max, 'metrics': row, 'args': vars(args),
             }, out)
-            save_atomic({'step': step, 'gen': gen.get_state(),
+            save_atomic({'split_identity': split_identity(args), 'step': step, 'gen': gen.get_state(),
                          **{k: m.state_dict() for k, m in parts.items()}}, state_path)
 
 

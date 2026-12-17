@@ -34,6 +34,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from leom.data import add_split_args, resolve_split, check_resume, split_identity, dataset_partition, train_action_stats
 from leom.common import CSVLog, fmt, pick_device, save_atomic, seed_all
 from leom.heads import InverseDynamicsHead, QuasimetricHead
 from leom.losses import LossRegistry, QRLDual, centered, lore_weights, qrl_loss
@@ -127,7 +128,9 @@ def main():
     ap.add_argument('--max-steps', type=int, default=0, help='stop early (smoke tests)')
     ap.add_argument('--seed', type=int, default=3072)
     ap.add_argument('--device', default='auto')
+    add_split_args(ap, add_frac=True)
     args = ap.parse_args()
+    split_kw = resolve_split(args, args.dataset or TASKS[args.task]['dataset'])
 
     import stable_worldmodel as swm
     from stable_worldmodel.wm.loss import SIGReg
@@ -139,13 +142,32 @@ def main():
     T = args.history + max(1, args.rollout_steps)
     ds = swm.data.load_dataset(args.dataset or task['dataset'], frameskip=fs, num_steps=T,
                                keys_to_load=['pixels', 'action'], keys_to_cache=['action'])
-    col = np.asarray(ds.get_col_data('action'), dtype=np.float64)
-    act_mean = torch.tensor(np.nanmean(col, 0), dtype=torch.float32, device=dev)
-    act_std = torch.tensor(np.nanstd(col, 0), dtype=torch.float32, device=dev).clamp(min=1e-8)
+    if split_kw['manifest']:
+        m = split_kw['manifest']
+        ids, mask = dataset_partition(ds, m)
+        train_ids = set(m['train_ids'])
+        act_mean, act_std = (x.to(dev) for x in train_action_stats(ds, mask))
+        indices = [i for i, (ep, start) in enumerate(ds.clip_indices)
+                   if ids[ep] in train_ids and start + ds.span <= ds.lengths[ep]]
+        if len(indices) < args.batch:
+            raise ValueError('insufficient training clips for a full batch')
+        ds = torch.utils.data.Subset(ds, indices)
+    else:
+        if args.frac != 1. or args.split_seed:
+            raise ValueError('scratch data selection requires --split-manifest')
+        print('[lowlevel] legacy full-dataset training, no backbone holdout')
+        col = np.asarray(ds.get_col_data('action'), dtype=np.float64)
+        act_mean = torch.tensor(np.nanmean(col, 0), dtype=torch.float32, device=dev)
+        act_std = torch.tensor(np.nanstd(col, 0), dtype=torch.float32, device=dev).clamp(min=1e-8)
     loader = torch.utils.data.DataLoader(ds, batch_size=args.batch, shuffle=True, drop_last=True,
                                          num_workers=args.workers, persistent_workers=args.workers > 0)
 
     cfg = lewm_config(fs * len(act_mean), history=args.history, img_size=args.img_size)
+    cfg['leom_training'] = {
+        'split_sha256': args.split_sha256,
+        'backbone_exposure': ('unknown' if args.init else 'train_only') if args.split_sha256 else 'full_dataset',
+        'normalization_provenance': 'manifest_train_rows' if args.split_sha256 else 'full_dataset',
+    }
     model = build_lewm(cfg)
     if args.init:
         model.load_state_dict(torch.load(resolve_checkpoint(args.init), map_location='cpu', weights_only=True))
@@ -171,6 +193,7 @@ def main():
     step, start = 0, 0
     if state_path.exists():  # rerun after a timed-out or preempted job: continue
         state = torch.load(state_path, map_location=dev, weights_only=True)
+        check_resume(state, args)
         for k, m in parts.items():
             m.load_state_dict(state[k])
         step, start = state['step'], state['epoch']
@@ -212,7 +235,7 @@ def main():
         if args.keep_every and (epoch + 1) % args.keep_every == 0:
             save_lewm(model, cfg, out, f'weights_ep{epoch + 1:03d}.pt')
         save_atomic({k: m.state_dict() for k, m in heads.items()}, out / 'heads.pt')
-        save_atomic({'step': step, 'epoch': epoch + 1, **{k: m.state_dict() for k, m in parts.items()}}, state_path)
+        save_atomic({'split_identity': split_identity(args), 'step': step, 'epoch': epoch + 1, **{k: m.state_dict() for k, m in parts.items()}}, state_path)
         if step >= total:
             break
 

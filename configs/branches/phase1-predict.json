@@ -1,0 +1,9 @@
+{
+  "output_root": "phase1/cohort",
+  "device": "cuda",
+  "options": {
+    "matched": "phase1/models/matched.pt",
+    "flow": "phase1/models/flow.pt",
+    "ens": "phase1/models/ens.pt"
+  }
+}
