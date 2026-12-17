@@ -1,0 +1,2 @@
+wall_s,method,controller,cost,score,goal_offset,budget,num_eval,seed,action_noise,displace,option,tag,frac,search,success_rate,eval_wall_s,eps,predictor_rows,predictor_flops,frames_encoded,bank_rows,ngc_nodes,eval_split,pair_seed,split_seed,split_sha256,cross_episode
+0.0,pi,head,,landing,150,300,1000,0,0.0,,,render,1.0,,0.1,908.9626348018646,10.21,0,0.0,61000,0,0,val,0,0,14d764933f76934c2d0a8902fc8bac620abf4c6d18138bdc41ed36719664c56e,0

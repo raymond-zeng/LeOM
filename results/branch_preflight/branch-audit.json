@@ -1,0 +1,371 @@
+{
+  "branches": 384,
+  "preflight": {
+    "exact_archive_pairs": true,
+    "overlap": 0,
+    "sampled_episodes": {
+      "hier_ctl_om_fm_hilbert_commanded_fb_off100_s0_s0.json": 477,
+      "hier_ctl_om_fm_hilbert_commanded_fb_off150_s0_s0.json": 176,
+      "hier_ctl_om_fm_hilbert_commanded_nofb_off100_s0_s0.json": 477,
+      "hier_ctl_om_fm_hilbert_commanded_nofb_off150_s0_s0.json": 176,
+      "hier_ctl_om_fm_hilbert_commanded_wfail_nofb_off100_s0_s0.json": 477,
+      "hier_ctl_om_fm_hilbert_commanded_wfail_nofb_off150_s0_s0.json": 176,
+      "hier_ctl_om_fm_hilbert_landing_fb_off100_s0_s0.json": 477,
+      "hier_ctl_om_fm_hilbert_landing_fb_off150_s0_s0.json": 176,
+      "hier_ctl_om_fm_hilbert_landing_nofb_off100_s0_s0.json": 477,
+      "hier_ctl_om_fm_hilbert_landing_nofb_off150_s0_s0.json": 176,
+      "hier_ctl_om_fm_hilbert_landing_wfail0_nofb_off100_s0_s0.json": 477,
+      "hier_ctl_om_fm_hilbert_landing_wfail0_nofb_off150_s0_s0.json": 176
+    },
+    "split_sha256": "14d764933f76934c2d0a8902fc8bac620abf4c6d18138bdc41ed36719664c56e",
+    "train": 17751,
+    "val": 934
+  },
+  "diagnostics": {
+    "9377b2709824345710a939d69afb320698e62a23309152e20ead5ba9b5be9460": {
+      "replay": {
+        "contact": {
+          "contacts": [
+            0,
+            8,
+            10,
+            9,
+            10
+          ],
+          "moved": true,
+          "separation": -0.5636921630089677
+        },
+        "elapsed_s": 30.890446552002686,
+        "initial": {
+          "block_angular_velocity": 0.0,
+          "block_speed": 0.0,
+          "dataset_agent_velocity": [
+            -49.43115997314453,
+            -29.274805068969727
+          ],
+          "dataset_rgb_sha256": "e9c725643d6a68693e079f53eb5cd21c861e9ef77a4164f314c7048035bff4d9",
+          "dataset_sim_latent_l2": 0.6580685377120972,
+          "initial_bodies": [
+            [
+              117.22704002380371,
+              334.30725805282594,
+              -49.43115997314453,
+              -29.274805068969727,
+              0.0,
+              0.0
+            ],
+            [
+              400.1339111328125,
+              271.5799865722656,
+              0.0,
+              0.0,
+              3.0048575401306152,
+              0.0
+            ]
+          ],
+          "position_delta": [
+            -0.49431159973144645,
+            -0.29274805068968135,
+            0.0,
+            0.0
+          ],
+          "sim_rgb_sha256": "4dcead6da974c821a89599766efced41014a48efe2efb6a1856179aa50cc525d"
+        },
+        "max_batched_vs_single_latent_err": 0.0005553364753723145,
+        "physics_error": {
+          "fresh": 0.0,
+          "reuse": 0.0
+        },
+        "remaining": 265,
+        "reset_seed": 0,
+        "rgb_sha256": "ef92f5059d20b0326fb9b257a2b656dd74d65d6e0df2eeb66bf207baaf0dccbc"
+      },
+      "ranking": {
+        "top_changed": true,
+        "pair_flips": 11,
+        "fm_pair_flips": 11
+      },
+      "bytes": 2857126
+    },
+    "a36e3ac1441327525238a6236e30d85089b6bbdcdad5e4dbb78f90693476b22a": {
+      "replay": {
+        "contact": {
+          "contacts": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "moved": false,
+          "separation": 125.56759070350833
+        },
+        "elapsed_s": 59.753138496002066,
+        "initial": {
+          "block_angular_velocity": 0.0,
+          "block_speed": 0.0,
+          "dataset_agent_velocity": [
+            2.719925880432129,
+            35.64936065673828
+          ],
+          "dataset_rgb_sha256": "cfe27e52bb4f091681b280a7ff5d1aae52478375d96333369e818678f2ded9b8",
+          "dataset_sim_latent_l2": 0.5960729122161865,
+          "initial_bodies": [
+            [
+              382.57312821388246,
+              405.64979804992674,
+              2.719925880432129,
+              35.64936065673828,
+              0.0,
+              0.0
+            ],
+            [
+              135.45082092285156,
+              420.04376220703125,
+              0.0,
+              0.0,
+              3.7453742027282715,
+              0.0
+            ]
+          ],
+          "position_delta": [
+            0.027199258804330384,
+            0.35649360656736917,
+            0.0,
+            0.0
+          ],
+          "sim_rgb_sha256": "4dad2b3219ce9ddeb06afa78c8bb0555f23576b2345791cd799bcc3c97dedfa5"
+        },
+        "max_batched_vs_single_latent_err": 0.0009126067161560059,
+        "physics_error": {
+          "fresh": 0.0,
+          "reuse": 0.0
+        },
+        "remaining": 295,
+        "reset_seed": 0,
+        "rgb_sha256": "9cbd80fb5f4a8adb88677cdd1440410f5f316b9be76d7681076a195abf901681"
+      },
+      "ranking": {
+        "top_changed": false,
+        "pair_flips": 1,
+        "fm_pair_flips": 1
+      },
+      "bytes": 2856245
+    },
+    "ac504abfcf6b5e5e20efa5dcdcd5327c137f57ada20ef31401525ff714fb51ed": {
+      "replay": {
+        "contact": {
+          "contacts": [],
+          "moved": null,
+          "separation": 124.9095297108619
+        },
+        "elapsed_s": 58.82953367799928,
+        "initial": {
+          "block_angular_velocity": 0.0,
+          "block_speed": 0.0,
+          "dataset_agent_velocity": [
+            108.80008697509766,
+            -25.891319274902344
+          ],
+          "dataset_rgb_sha256": "fddefdb34a0bd02f995c66d8508415a9f17916d6bb565518af1ce946ef3f7f3f",
+          "dataset_sim_latent_l2": 0.5789980292320251,
+          "initial_bodies": [
+            [
+              190.68597755432128,
+              427.6950052642822,
+              108.80008697509766,
+              -25.891319274902344,
+              0.0,
+              0.0
+            ],
+            [
+              159.3551025390625,
+              275.7309265136719,
+              0.0,
+              0.0,
+              2.4881908893585205,
+              0.0
+            ]
+          ],
+          "position_delta": [
+            1.0880008697509709,
+            -0.25891319274904845,
+            0.0,
+            0.0
+          ],
+          "sim_rgb_sha256": "0b3dce3fbc3dfeea84c9e3ffe8cd0d6b961194729d826c56bc9c01d4804577e1"
+        },
+        "max_batched_vs_single_latent_err": 0.0007447898387908936,
+        "physics_error": {
+          "fresh": 0.0,
+          "reuse": 0.0
+        },
+        "remaining": 300,
+        "reset_seed": 0,
+        "rgb_sha256": "0b3dce3fbc3dfeea84c9e3ffe8cd0d6b961194729d826c56bc9c01d4804577e1"
+      },
+      "ranking": {
+        "top_changed": false,
+        "pair_flips": 1,
+        "fm_pair_flips": 1
+      },
+      "bytes": 2855130
+    },
+    "f0d68f427d9ae327ab3085e0f8b99aa18b4758e6ff242d5bf2c3e79ed8e0a624": {
+      "replay": {
+        "contact": {
+          "contacts": [
+            0,
+            0,
+            0,
+            7,
+            10
+          ],
+          "moved": true,
+          "separation": -0.04227149470454705
+        },
+        "elapsed_s": 33.15202773800411,
+        "initial": {
+          "block_angular_velocity": 0.0,
+          "block_speed": 0.0,
+          "dataset_agent_velocity": [
+            -177.4592742919922,
+            -70.10326385498047
+          ],
+          "dataset_rgb_sha256": "b79ce5730c8b2d485f921962b4ebf6c5e243f12ed6ce5e846fd9bde6448be27c",
+          "dataset_sim_latent_l2": 0.9951475858688354,
+          "initial_bodies": [
+            [
+              271.20001663208006,
+              149.84768867492676,
+              -177.4592742919922,
+              -70.10326385498047,
+              0.0,
+              0.0
+            ],
+            [
+              72.19035339355469,
+              254.13153076171875,
+              0.0,
+              0.0,
+              5.025676727294922,
+              0.0
+            ]
+          ],
+          "position_delta": [
+            -1.7745927429199355,
+            -0.7010326385498047,
+            0.0,
+            0.0
+          ],
+          "sim_rgb_sha256": "6b8a239467ad0d922aea8b516014417770c6e95a367ac8aa5e0724f128872472"
+        },
+        "max_batched_vs_single_latent_err": 0.0008971691131591797,
+        "physics_error": {
+          "fresh": 0.0,
+          "reuse": 0.0
+        },
+        "remaining": 275,
+        "reset_seed": 0,
+        "rgb_sha256": "f8422fdb75f6012aef296328bf3666611214adf73eb012724fd56a7e5a358e6c"
+      },
+      "ranking": {
+        "top_changed": false,
+        "pair_flips": 1,
+        "fm_pair_flips": 1
+      },
+      "bytes": 2857140
+    }
+  },
+  "fm_slots_by_horizon": {
+    "1": {
+      "slots": 3,
+      "inside": 2
+    },
+    "2": {
+      "slots": 4,
+      "inside": 3
+    },
+    "3": {
+      "slots": 3,
+      "inside": 1
+    },
+    "4": {
+      "slots": 3,
+      "inside": 0
+    },
+    "5": {
+      "slots": 3,
+      "inside": 0
+    },
+    "6": {
+      "slots": 4,
+      "inside": 0
+    },
+    "7": {
+      "slots": 4,
+      "inside": 0
+    },
+    "8": {
+      "slots": 4,
+      "inside": 0
+    }
+  },
+  "fm_inside_share": 0.21428571428571427,
+  "limited_outside_slots": false,
+  "fired_inside_one_block_share": 0.2891566265060241,
+  "projected_200_serial_seconds_without_hier": 9131.257323200407,
+  "projected_200_anchor_bytes": 571282050.0,
+  "anchor_wall_seconds": {
+    "9377b2709824345710a939d69afb320698e62a23309152e20ead5ba9b5be9460": 30.890446552002686,
+    "a36e3ac1441327525238a6236e30d85089b6bbdcdad5e4dbb78f90693476b22a": 59.753138496002066,
+    "ac504abfcf6b5e5e20efa5dcdcd5327c137f57ada20ef31401525ff714fb51ed": 58.82953367799928,
+    "f0d68f427d9ae327ab3085e0f8b99aa18b4758e6ff242d5bf2c3e79ed8e0a624": 33.15202773800411
+  },
+  "fm": {
+    "n": 112,
+    "action_changed_count": 83,
+    "fired_and_changed": 83,
+    "m8_fire_rate": 0.7410714285714286
+  },
+  "strata": {
+    "goal_near": {
+      "n": 0,
+      "action_changed_count": 0,
+      "fired_and_changed": 0,
+      "m8_fire_rate": null
+    },
+    "goal_far": {
+      "n": 16,
+      "action_changed_count": 0,
+      "fired_and_changed": 0,
+      "m8_fire_rate": 0.0
+    },
+    "fm_near": {
+      "n": 32,
+      "action_changed_count": 32,
+      "fired_and_changed": 32,
+      "m8_fire_rate": 1.0
+    },
+    "fm_far": {
+      "n": 80,
+      "action_changed_count": 51,
+      "fired_and_changed": 51,
+      "m8_fire_rate": 0.6375
+    },
+    "fm_inside": {
+      "n": 24,
+      "action_changed_count": 24,
+      "fired_and_changed": 24,
+      "m8_fire_rate": 1.0
+    },
+    "fm_outside": {
+      "n": 88,
+      "action_changed_count": 59,
+      "fired_and_changed": 59,
+      "m8_fire_rate": 0.6704545454545454
+    }
+  },
+  "below_fire_gate": false,
+  "started_inside_eps": 0.1875
+}

@@ -1,0 +1,21 @@
+{
+  "split_sha256": "14d764933f76934c2d0a8902fc8bac620abf4c6d18138bdc41ed36719664c56e",
+  "train": 17751,
+  "val": 934,
+  "overlap": 0,
+  "exact_archive_pairs": true,
+  "sampled_episodes": {
+    "hier_ctl_om_fm_hilbert_landing_wfail0_nofb_off150_s0_s0.json": 176,
+    "hier_ctl_om_fm_hilbert_landing_nofb_off100_s0_s0.json": 477,
+    "hier_ctl_om_fm_hilbert_landing_fb_off150_s0_s0.json": 176,
+    "hier_ctl_om_fm_hilbert_commanded_wfail_nofb_off150_s0_s0.json": 176,
+    "hier_ctl_om_fm_hilbert_commanded_fb_off150_s0_s0.json": 176,
+    "hier_ctl_om_fm_hilbert_commanded_fb_off100_s0_s0.json": 477,
+    "hier_ctl_om_fm_hilbert_commanded_nofb_off100_s0_s0.json": 477,
+    "hier_ctl_om_fm_hilbert_landing_nofb_off150_s0_s0.json": 176,
+    "hier_ctl_om_fm_hilbert_landing_wfail0_nofb_off100_s0_s0.json": 477,
+    "hier_ctl_om_fm_hilbert_commanded_wfail_nofb_off100_s0_s0.json": 477,
+    "hier_ctl_om_fm_hilbert_commanded_nofb_off150_s0_s0.json": 176,
+    "hier_ctl_om_fm_hilbert_landing_fb_off100_s0_s0.json": 477
+  }
+}

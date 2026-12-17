@@ -1,0 +1,10 @@
+flat8 minus flat1 1000 176 rates, delta, CI, equal-episode delta (percent) [65.   62.8   2.2  -0.73  5.14 -0.24] wins/losses 135 113
+stale minus flat8 1000 176 rates, delta, CI, equal-episode delta (percent) [73.   65.    8.    4.99 11.05 12.48] wins/losses 161 81
+adapted minus flat8 1000 176 rates, delta, CI, equal-episode delta (percent) [74.   65.    9.    6.   12.1  11.78] wins/losses 160 70
+stale minus adapted 1000 176 rates, delta, CI, equal-episode delta (percent) [73.   74.   -1.   -3.8   1.77  0.7 ] wins/losses 84 94
+control minus flat1 1000 176 rates, delta, CI, equal-episode delta (percent) [63.3  62.8   0.5  -1.6   2.59  1.36] wins/losses 62 57
+render_fixed minus control 1000 176 rates, delta, CI, equal-episode delta (percent) [64.3  63.3   1.   -1.37  3.47  2.45] wins/losses 85 75
+render minus control initially near 17 6 rates, delta, CI, equal-episode delta (percent) [ 17.65  23.53  -5.88 -13.04   0.    -2.78] wins/losses 0 1
+flat1 minus archive 1000 176 rates, delta, CI, equal-episode delta (percent) [62.8  62.3   0.5  -1.88  2.83 -2.08] wins/losses 93 88
+stale minus archive 1000 176 rates, delta, CI, equal-episode delta (percent) [73.   76.6  -3.6  -6.92 -0.3  -2.19] wins/losses 78 114
+adapted minus archive 1000 176 rates, delta, CI, equal-episode delta (percent) [74.   72.5   1.5  -1.26  4.22 -0.65] wins/losses 102 87
