@@ -118,6 +118,10 @@ case "$EXP" in
     sub am-ev-cem    --mem=64G --time=02:00:00 am_eval_cem >/dev/null
     sub am-ev-hier   --dependency=afterok:$j3     --gres=gpu:l40s:1 --mem=64G --time=02:00:00 am_eval_hier >/dev/null
     ;;
+  am_followup)
+    echo "=== Visual AntMaze-Medium Follow-up (--goal-snap + dH_linear + --cross-episode) ==="
+    sub am-ev-fup --gres=gpu:l40s:1 --mem=64G --time=01:30:00 am_eval_followup >/dev/null
+    ;;
   *)
     echo "Unknown experiment: $EXP (expected exp1..exp5, cd_*, am_smoke, am_prep, am_train_eval)" >&2
     exit 1

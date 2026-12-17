@@ -570,6 +570,43 @@ am_eval_hier)
   done
   ;;
 
+am_eval_followup)
+  AM_LEWM="runs/antmaze_medium/lewm_s${SEED}"
+  AM_LAT="latents/antmaze_medium.pt"
+  AM_HEADS="runs/antmaze_medium/heads_flow_pi_s${SEED}.pt"
+  AM_SUB="runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt"
+  AM_OPT="runs/antmaze_medium/option_flow_om_T16_s${SEED}.pt"
+  # 1) Within-episode: isolate --goal-snap (hilbert) and --cost dH_linear
+  for cost in hilbert dH_linear; do
+    for pair in "200:400" "400:600"; do
+      off="${pair%%:*}"; bud="${pair##*:}"
+      python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+        --heads "$AM_HEADS" --method hier --option "$AM_OPT" --cost "$cost" \
+        --w-dist 4 --search learned --subgoal "$AM_SUB" --snap 0 --mix-bank 0.0 \
+        --pi-samples 1 --om-temp 0.0 --goal-snap --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+        --goal-offset "$off" --budget "$bud" --num-eval 200 --seed "$SEED" --eval-split val \
+        --tag "am_hier_flow_om_T16_t0_gsnap_${cost}_off${off}_b${bud}_s${SEED}"
+    done
+  done
+  # 2) Cross-episode stitching (budget 600, n=200, val)
+  python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+    --heads "$AM_HEADS" --method pi --pi-samples 1 --no-fallback --cross-episode \
+    --budget 600 --num-eval 200 --seed "$SEED" --eval-split val \
+    --tag "am_cross_flow_pi_m1_b600_s${SEED}"
+  python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+    --heads "$AM_HEADS" --method proposer --subgoal "$AM_SUB" --pi-samples 1 --no-fallback --cross-episode \
+    --budget 600 --num-eval 200 --seed "$SEED" --eval-split val \
+    --tag "am_cross_proposer_k16_b600_s${SEED}"
+  for cost in hilbert dH_linear; do
+    python -m leom.evaluate --task antmaze-medium --lewm "$AM_LEWM" --latents "$AM_LAT" \
+      --heads "$AM_HEADS" --method hier --option "$AM_OPT" --cost "$cost" \
+      --w-dist 4 --search learned --subgoal "$AM_SUB" --snap 0 --mix-bank 0.0 \
+      --pi-samples 1 --om-temp 0.0 --goal-snap --no-fallback --p-direct 0.0 --min-hop-dist 5.0 \
+      --cross-episode --budget 600 --num-eval 200 --seed "$SEED" --eval-split val \
+      --tag "am_cross_hier_flow_om_T16_t0_gsnap_${cost}_b600_s${SEED}"
+  done
+  ;;
+
 *)
   echo "Unknown stage: $STAGE" >&2
   exit 1
