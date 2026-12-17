@@ -12,7 +12,9 @@ so results are directly comparable to H-JEPA / OGBench baselines.
 """
 
 import argparse
+import sys
 import time
+import types
 
 import gymnasium
 import numpy as np
@@ -126,6 +128,80 @@ def run_task(envs, task_id, agent, ll, mean, std, budget, seed, dev):
     return success
 
 
+def load_hjepa_trajs(path: str):
+    for mod in ('sklearn', 'sklearn.preprocessing', 'sklearn.preprocessing._data'):
+        if mod not in sys.modules:
+            m = types.ModuleType(mod)
+            class _Dummy:
+                def __setstate__(self, st):
+                    self.__dict__.update(st)
+            m.StandardScaler = _Dummy
+            sys.modules[mod] = m
+    return torch.load(path, map_location='cpu', weights_only=False)['data']
+
+
+def run_hjepa_trajs(envs, trajs, agent, ll, mean, std, budget, seed, dev):
+    n = len(trajs)
+    fs = ll.frameskip
+    a_dim = len(mean)
+    obs_list, goal_list = [], []
+    for i, (env, ep) in enumerate(zip(envs, trajs)):
+        env.reset(seed=seed * 1000 + i)
+        u = env.unwrapped
+        qpos = np.asarray(ep['qpos'][0], dtype=np.float64)
+        qvel = np.asarray(ep['qvel'][0], dtype=np.float64)
+        goal_xy = np.asarray(ep['goal_xy'][0], dtype=np.float64)
+        u.set_goal(goal_xy=goal_xy)
+        u.set_state(qpos, qvel)
+        obs = u.get_ob()
+        g_img = np.asarray(ep['goal'][0], dtype=np.uint8)
+        if g_img.ndim == 3 and g_img.shape[0] == 3:
+            g_img = np.transpose(g_img, (1, 2, 0))
+        if i == 0:
+            p_img = np.asarray(ep['pixels'][0], dtype=np.uint8)
+            if p_img.ndim == 3 and p_img.shape[0] == 3:
+                p_img = np.transpose(p_img, (1, 2, 0))
+            mae = float(np.abs(obs.astype(np.float32) - p_img.astype(np.float32)).mean())
+            print(f'[hjepa_eval] ep0 render vs hjepa pixels MAE={mae:.2f}/255', flush=True)
+        obs_list.append(obs)
+        goal_list.append(g_img)
+
+    z0 = ll.encode(np.ascontiguousarray(np.stack(obs_list)))
+    zg = ll.encode(np.ascontiguousarray(np.stack(goal_list)))
+    window = Window.single(z0, ll.action_dim)
+    agent.reset(n, dev)
+
+    done = np.zeros(n, dtype=bool)
+    success = np.zeros(n, dtype=bool)
+    raw = None
+    block = None
+
+    for t in range(budget):
+        if t > 0 and t % fs == 0:
+            z = ll.encode(np.ascontiguousarray(np.stack(obs_list)))
+            window = window.push(block, z, ll.history_size)
+        if t % fs == 0:
+            with torch.no_grad():
+                block = agent.act(window, zg, done=done)
+            raw = block.view(n, fs, a_dim).cpu().numpy() * std + mean
+
+        acts = raw[:, t % fs].astype(np.float32)
+        for i, env in enumerate(envs):
+            if done[i]:
+                continue
+            obs, _rew, term, trunc, info = env.step(acts[i])
+            obs_list[i] = obs
+            if term or float(info.get('success', 0.0)) > 0.5:
+                success[i] = True
+                done[i] = True
+            elif trunc:
+                done[i] = True
+        if done.all():
+            break
+
+    return success
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--env', default='visual-antmaze-medium-v0')
@@ -149,6 +225,8 @@ def main():
     ap.add_argument('--om-temp', type=float, default=-1.0)
     ap.add_argument('--episodes-per-task', type=int, default=30)
     ap.add_argument('--budget', type=int, default=1000)
+    ap.add_argument('--hjepa-trajs', default='', help='path to H-JEPA eval_trajs .pt file')
+    ap.add_argument('--seeds', default='', help='comma-separated seeds for --hjepa-trajs (default: --seed)')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto')
     ap.add_argument('--tag', default='')
@@ -162,6 +240,32 @@ def main():
     mean = buf.action_mean.cpu().numpy()
     std = buf.action_std.cpu().numpy()
     agent, eps = build_agent(args, ll, buf, dev)
+
+    if args.hjepa_trajs:
+        trajs = load_hjepa_trajs(args.hjepa_trajs)
+        seeds = [int(s) for s in args.seeds.split(',') if s] if args.seeds else [args.seed]
+        envs = [gymnasium.make(args.env, max_episode_steps=args.budget) for _ in range(len(trajs))]
+        t0 = time.time()
+        seed_rates = []
+        for s in seeds:
+            seed_all(s)
+            succ = run_hjepa_trajs(envs, trajs, agent, ll, mean, std, args.budget, s, dev)
+            rate = 100.0 * float(succ.mean())
+            seed_rates.append(rate)
+            print(f'[hjepa_eval {args.tag or args.method}] seed={s}: {rate:.1f}% ({int(succ.sum())}/{len(succ)})', flush=True)
+        for env in envs:
+            env.close()
+        mean_r = float(np.mean(seed_rates))
+        std_r = float(np.std(seed_rates))
+        wall = time.time() - t0
+        print(f'[hjepa_eval {args.tag or args.method}] MEAN={mean_r:.1f}% +- {std_r:.1f}% (n={len(trajs)}x{len(seeds)}) wall={wall:.1f}s', flush=True)
+        CSVLog(results_dir(args.task) / 'hjepa_d3_eval.csv').write(
+            env=args.env, trajs=args.hjepa_trajs, method=args.method,
+            cost=args.cost if args.method == 'hier' else '',
+            goal_snap=int(args.goal_snap), budget=args.budget, seeds=','.join(map(str, seeds)),
+            eps=eps, tag=args.tag, mean_success=mean_r, std_success=std_r, wall_s=wall,
+        )
+        return
 
     envs = [gymnasium.make(args.env, max_episode_steps=args.budget) for _ in range(args.episodes_per_task)]
     t0 = time.time()

@@ -635,6 +635,30 @@ am_eval_ogbench5)
     --tag "ogb5_hier_flow_om_T16_t0_nogsnap_dH_linear_s${SEED}"
   ;;
 
+am_eval_hjepa_d3)
+  AM_LEWM="runs/antmaze_medium/lewm_s${SEED}"
+  AM_LAT="latents/antmaze_medium.pt"
+  AM_HEADS="runs/antmaze_medium/heads_flow_pi_s${SEED}.pt"
+  AM_SUB="runs/antmaze_medium/subgoal_fm_k16_s${SEED}.pt"
+  AM_OPT="runs/antmaze_medium/option_flow_om_T16_s${SEED}.pt"
+  TRAJS="data/hjepa_eval_trajs/expert_grid_d3_n50.pt"
+  python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+    --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" \
+    --method pi --pi-samples 1 --hjepa-trajs "$TRAJS" --budget 350 --seeds "42,43,44" \
+    --tag "hjepa_d3_flow_pi_m1"
+  python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+    --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" --subgoal "$AM_SUB" \
+    --method proposer --pi-samples 1 --hjepa-trajs "$TRAJS" --budget 350 --seeds "42,43,44" \
+    --tag "hjepa_d3_proposer_k16"
+  for cost in hilbert dH_linear; do
+    python -m leom.eval_ogbench_tasks --env visual-antmaze-medium-v0 --task antmaze-medium \
+      --lewm "$AM_LEWM" --latents "$AM_LAT" --heads "$AM_HEADS" --subgoal "$AM_SUB" \
+      --option "$AM_OPT" --method hier --cost "$cost" --om-temp 0.0 --goal-snap \
+      --hjepa-trajs "$TRAJS" --budget 350 --seeds "42,43,44" \
+      --tag "hjepa_d3_hier_flow_om_T16_t0_gsnap_${cost}"
+  done
+  ;;
+
 *)
   echo "Unknown stage: $STAGE" >&2
   exit 1

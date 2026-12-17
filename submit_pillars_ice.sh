@@ -126,6 +126,10 @@ case "$EXP" in
     echo "=== Visual AntMaze-Medium Official OGBench 5-Task Eval (30 eps x 5 tasks = 150 eps) ==="
     sub am-ogb5 --gres=gpu:l40s:1 --mem=64G --time=01:00:00 am_eval_ogbench5 >/dev/null
     ;;
+  am_hjepa_d3)
+    echo "=== Visual AntMaze-Medium H-JEPA Exact 50-Ep x 3-Seed Eval (expert_grid_d3_n50.pt, b=350) ==="
+    sub am-hjepa --gres=gpu:l40s:1 --mem=64G --time=01:00:00 am_eval_hjepa_d3 >/dev/null
+    ;;
   *)
     echo "Unknown experiment: $EXP (expected exp1..exp5, cd_*, am_smoke, am_prep, am_train_eval)" >&2
     exit 1
