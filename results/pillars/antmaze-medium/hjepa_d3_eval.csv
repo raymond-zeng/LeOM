@@ -1,0 +1,5 @@
+wall_s,env,trajs,method,cost,goal_snap,budget,seeds,eps,tag,mean_success,std_success
+74.48659610748291,visual-antmaze-medium-v0,data/hjepa_eval_trajs/expert_grid_d3_n50.pt,pi,,0,350,"42,43,44",10.787099075317384,hjepa_d3_flow_pi_m1,67.33333333333333,4.714045207910316
+46.245906591415405,visual-antmaze-medium-v0,data/hjepa_eval_trajs/expert_grid_d3_n50.pt,proposer,,0,350,"42,43,44",10.787099075317384,hjepa_d3_proposer_k16,16.0,0.0
+1091.4705410003662,visual-antmaze-medium-v0,data/hjepa_eval_trajs/expert_grid_d3_n50.pt,hier,hilbert,1,350,"42,43,44",10.787099075317384,hjepa_d3_hier_flow_om_T16_t0_gsnap_hilbert,28.0,1.632993161855452
+1092.8681621551514,visual-antmaze-medium-v0,data/hjepa_eval_trajs/expert_grid_d3_n50.pt,hier,dH_linear,1,350,"42,43,44",10.787099075317384,hjepa_d3_hier_flow_om_T16_t0_gsnap_dH_linear,35.333333333333336,8.219218670625303

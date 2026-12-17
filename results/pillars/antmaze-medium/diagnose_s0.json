@@ -1,0 +1,18 @@
+{
+  "wall_s": 0.0,
+  "latents": "latents/antmaze_medium.pt",
+  "lewm": "runs/antmaze_medium/lewm_s0",
+  "tag": "_s0",
+  "probe_err_1": 0.36551401019096375,
+  "rollout_err_8": 0.7604447603225708,
+  "rollout_err_16": 0.9609575867652893,
+  "rollout_err_32": 1.372114896774292,
+  "saturation_1": 0.31196263432502747,
+  "saturation_2": 0.5373697280883789,
+  "saturation_5": 0.7594583034515381,
+  "saturation_10": 0.8207101821899414,
+  "saturation_20": 0.8863932490348816,
+  "saturation_40": 0.9262219667434692,
+  "eff_rank": 71.2400131225586,
+  "spearman_l2_datatime": 0.23664516168646516
+}

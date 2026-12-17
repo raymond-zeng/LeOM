@@ -1,0 +1,17 @@
+{
+  "wall_s": 0.0,
+  "latents": "latents/cube_double.pt",
+  "lewm": "runs/cube_double/lewm_s0",
+  "tag": "_ep1_s0",
+  "probe_err_1": 3.6289122104644775,
+  "rollout_err_8": 3.779226303100586,
+  "rollout_err_16": 3.782358169555664,
+  "rollout_err_32": 3.7604782581329346,
+  "saturation_1": 0.4041661024093628,
+  "saturation_2": 0.574036180973053,
+  "saturation_5": 0.716312050819397,
+  "saturation_10": 0.7996995449066162,
+  "saturation_20": 0.8826879262924194,
+  "eff_rank": 121.20096588134766,
+  "spearman_l2_datatime": 0.4934372361223664
+}
