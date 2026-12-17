@@ -354,6 +354,9 @@ class CommandPlanner:
             endpoints = {'cmd': cmd, 'geo': cmd + shrink[..., None] * (state - cmd),
                          'om': out['landing'].reshape(b, s, d)}
             short = (distance < cfg.min_hop_dist) & ((state - target).norm(dim=-1) >= cfg.min_hop_dist)
+            if j == 0 and control is not None:
+                control.eligible = ~short
+                control.horizons = getattr(propose, 'horizons', None)
             tau = out['tau'].reshape(b, s)
             p = self._eff_p(out).reshape(b, s)
             run = run + 1e4 * short + cfg.w_tau * tau

@@ -26,7 +26,7 @@ class Run:
     @property
     def rows(self):
         a = self.arm
-        m = 8 if self.mode == 'mean8' else 1
+        m = 8 if self.mode in ('mean8', 'mc_noise') else 1
         return 0 if a.width == 1 else a.width * (1 + m*(a.depth - 1))
 
 
@@ -46,7 +46,7 @@ def batch():
         Run('ens_96x1', om('ens',96)),
         Run('ens_96x8', om('ens',96), mode='mean8'),
         Run('ens_shuffle', ensemble, mode='shuffle'),
-        Run('ens_noise', ensemble, mode='noise'),
+        Run('ens_shuffle_k', ensemble, mode='shuffle_k'),
         Run('ens_cap4', om('ens',768,1), horizon=4),
     ]
     runs += [Run(f'weight{w}',single,weight=w) for w in (15,50,150)]
@@ -54,7 +54,9 @@ def batch():
     runs += [Run(f'{t}_s{s}',om('matched',s,1),transform=t)
              for t in ('raw','full') for s in (8,64,768)]
     # Schedule the expensive fixed-breadth comparison separately.
-    return runs + [Run('ens_768x8', ensemble, mode='mean8')]
+    return runs + [Run('ens_768x8', ensemble, mode='mean8'),
+                   Run('full_k5', single, transform='full'),
+                   Run('ens_mc_noise', ensemble, mode='mc_noise')]
 
 
 def digest_pairs(data):
@@ -73,7 +75,11 @@ def check_cross(data):
 def fit_both(models, path, manifest, dev, ll, ctrl, data, hashes):
     """Single fit job shares exact simulated labels across the two models."""
     val = LatentBuffer.load(path, dev, 'val', manifest=manifest)
-    pool = exclude_evaluation(val, data[0]+data[2])
+    meta = checked_pool(data, manifest, cross=True)
+    keep = set(meta['calibration_episodes'])
+    pool = exclude_evaluation(val, sorted(set(manifest['val_ids']) - keep))
+    if set(pool.episodes().tolist()) != keep:
+        raise ValueError('cache calibration IDs differ from preflight')
     prop = CommandProposal(pool, 8, weights={**CommandProposal.DEFAULT_WEIGHTS, 'planner':0})
     gen = torch.Generator().manual_seed(913)
     torch.manual_seed(913)
@@ -81,7 +87,7 @@ def fit_both(models, path, manifest, dev, ll, ctrl, data, hashes):
     h = hashlib.sha256()
     for v in (hops.z0, hops.command, hops.success):
         h.update(v.detach().cpu().contiguous().numpy().tobytes())
-    result = dict(cohort=digest_pairs(data), split=manifest['split_sha256'],
+    result = dict(cohort=digest_pairs(data), nominal=meta['nominal'], split=manifest['split_sha256'],
                   hashes=hashes, calibration_episodes=pool.episodes().tolist(),
                   n=len(hops.success), hops_sha256=h.hexdigest())
     for name, model in models.items():
@@ -101,26 +107,29 @@ def transform(model, kind, fit, device):
     return wrapper
 
 
+def checked_pool(data, manifest, cross):
+    meta = json.loads(Path('phase3/pool.json').read_text())
+    key = 'cohort' if cross else 'nominal'
+    ids = set(meta['calibration_episodes'])
+    if not ids or not ids <= set(manifest['val_ids']) or ids & set(manifest['train_ids']):
+        raise ValueError('invalid shared calibration pool')
+    if meta[key] != digest_pairs(data if cross else data[:2]) or meta['split'] != manifest['split_sha256']:
+        raise ValueError('cohort differs from CPU preflight')
+    if ids & (set(data[0]) | set(data[2] or [])):
+        raise ValueError('evaluation overlaps calibration')
+    return meta
+
+
 def apply(run, model, device, data, manifest, hashes, out):
-    if run.cross:
-        meta = json.loads((out/'cross_fit.json').read_text())
-        if meta['cohort'] != digest_pairs(data) or meta['split'] != manifest['split_sha256']:
-            raise ValueError('calibration cohort mismatch')
-        if set(meta['calibration_episodes']) & set(data[0]+data[2]):
-            raise ValueError('cross calibration leakage')
-        fit = meta[run.arm.model]
-    else:
-        path = Path('phase2/disjoint/nominal/cal_s768_k5_om_om/episodes.json')
-        meta = json.loads(path.read_text())
-        fit = meta['calibration']
-        if (meta['split_sha256'] != manifest['split_sha256'] or
-                data[:2] != [meta['episodes'], meta['starts']] or
-                set(fit['calibration_episodes']) & set(data[0])):
-            raise ValueError('nominal calibration cohort mismatch')
+    pool = checked_pool(data, manifest, run.cross)
+    meta = json.loads((out/'cross_fit.json').read_text())
+    for key in ('nominal','cohort','split','calibration_episodes'):
+        if pool[key] != meta[key]:
+            raise ValueError(f'shared calibration mismatch: {key}')
     if any(meta['hashes'].get(k) != v for k,v in hashes.items()):
         raise ValueError('calibration checkpoint mismatch')
-    wrapper = transform(model, run.transform, fit, device)
+    wrapper = transform(model, run.transform, meta[run.arm.model], device)
     info = dict(scale=float(wrapper.logit_scale), bias=float(wrapper.logit_bias),
-                alpha=0., calibration_episodes=meta['calibration_episodes'] if run.cross
-                else fit['calibration_episodes'], hops_sha256=meta.get('hops_sha256'))
+                alpha=0., calibration_episodes=meta['calibration_episodes'],
+                hops_sha256=meta['hops_sha256'])
     return wrapper, info

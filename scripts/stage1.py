@@ -107,6 +107,8 @@ def main():
     data = [episodes, starts, goal_episodes, goal_starts]
     if run and cross:
         phase3.check_cross(data)
+    if run:
+        phase3.checked_pool(data, manifest, cross)
     metadata = audit_folds(geometry, rows(Path('phase1/cohort/anchors.jsonl')), episodes)
     coeff = coefficients(geometry, episodes, dev)
     if group != 'stitched':
@@ -182,7 +184,7 @@ def main():
         planner.retrieve = phase2.retrieval(cohort['latents'], manifest, dev)
     keys = list(zip(episodes, starts, goal_episodes, goal_starts)) if cross else list(zip(episodes, starts))
     agent = FactorialAgent(arm, planner, ctrl, keys, coeff,
-                           mode=run.mode if run else None, horizon=run.horizon if run else 8)
+                           mode=(run.mode or "observe") if run and arm.width > 1 else None, horizon=run.horizon if run else 8)
     policy = FactorialPolicy(ll, agent, cache['action_mean'], cache['action_std'], dev, trace=True)
     world = paired_world(swm)(
         task['env_name'], num_envs=len(episodes), image_shape=(224, 224), max_episode_steps=600

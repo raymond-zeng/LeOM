@@ -54,6 +54,8 @@ def proposal_stream(proposer, keys, fixed=False, minimum=5.0, *, horizon=8):
         b, s, d = z.shape
         direct = int(s > 1)
         result = g.clone()
+        if depth == 0:
+            propose.horizons = torch.zeros((b,s),device=z.device,dtype=torch.long)
         mask = torch.ones((b, s), device=z.device, dtype=torch.bool)
         mask[:, :direct] = False
         for retry in range(4 if direct else 1):
@@ -69,8 +71,12 @@ def proposal_stream(proposer, keys, fixed=False, minimum=5.0, *, horizon=8):
                 noises.append(torch.randn((767, d), generator=gen, device=z.device)[: s - direct])
             k = torch.stack(ks)[inverse, slots - direct]
             noise = torch.stack(noises)[inverse, slots - direct]
+            if fixed:
+                k = torch.full_like(k, 2 if fixed is True else int(fixed))
+            if depth == 0:
+                propose.horizons[lanes, slots] = k
             result[lanes, slots] = proposer.sample(
-                z[lanes, slots], g[lanes, slots], torch.full_like(k, 2 if fixed is True else int(fixed)) if fixed else k, noise=noise
+                z[lanes, slots], g[lanes, slots], k, noise=noise
             )
             mask = ((result - z).norm(dim=-1) < minimum) & ((g - z).norm(dim=-1) >= minimum)
             mask[:, :direct] = False
@@ -80,48 +86,95 @@ def proposal_stream(proposer, keys, fixed=False, minimum=5.0, *, horizon=8):
 
 
 class Continuations:
-    """One stream per suffix. Keep all draws paired by episode, replan and slot."""
+    """Paired suffix streams and per-decision diagnostics for Phase 3."""
+
+    fields = ('root_score', 'suffix_sd', 'selected_score', 'mean_prefix',
+              'first_choice_changed', 'root_rank', 'root_percentile', 'selected_k',
+              'root_sd', 'corr_a_d', 'mc_var', 'mean_b_var', 'mean_d_var',
+              'mean_min_agree', 'single_mean_agree', 'single_rank', 'valid_roots')
 
     def __init__(self, proposer, keys, minimum, mode):
-        if mode not in ('mean8', 'shuffle', 'noise'):
+        if mode not in ('mean8', 'shuffle', 'noise', 'mc_noise', 'shuffle_k', 'observe'):
             raise ValueError(mode)
         self.keys, self.mode = keys, mode
         self.proposer, self.minimum = proposer, minimum
-        self.repeats = 8 if mode == 'mean8' else 1
+        self.repeats = 8 if mode in ('mean8', 'mc_noise') else 1
+        self.horizons = self.eligible = None
 
     def stream(self, m):
         keys = [(k, 'continuation', m) for k in self.keys] if m else self.keys
         return proposal_stream(self.proposer, keys, minimum=self.minimum)
 
     def reduce(self, root, scores, depths):
-        # Mean of per-chain prefix minima. A common best prefix across chains
-        # would estimate a different policy.
+        # All rank/variance diagnostics exclude roots with a hard short-hop penalty.
+        valid = self.eligible if self.eligible is not None else torch.ones_like(root, dtype=torch.bool)
+        n = valid.sum(1).clamp_min(1)
+        def avg(x):
+            return x.masked_fill(~valid, 0).sum(1) / n
+
+        def center(x):
+            return x - avg(x)[:, None]
+
+        delta = scores[0] - root
+        a, d = center(root), center(delta)
+        sd_a, sd_d = avg(a.square()).sqrt(), avg(d.square()).sqrt()
+        stats = dict(root_sd=sd_a, suffix_sd=sd_d, valid_roots=n,
+                     corr_a_d=avg(a*d)/(sd_a*sd_d))
+        if self.repeats > 1:
+            b = torch.stack(scores, dim=-1)
+            mean = b.mean(-1)
+            mc = avg(b.var(-1, unbiased=True))
+            stats.update(mc_var=mc, mean_b_var=avg(center(mean).square()),
+                         mean_d_var=avg(center(mean-root).square()),
+                         mean_min_agree=mean.argmin(1) == b.amin(-1).argmin(1),
+                         single_mean_agree=mean.argmin(1) == scores[0].argmin(1))
+
         if self.mode == 'mean8':
-            total = torch.stack(scores).mean(0)
+            total = mean
             selected_depths = torch.stack(depths, dim=-1)
+        elif self.mode == 'observe':
+            total = scores[0]
+            selected_depths = depths[0][..., None]
         else:
-            delta = scores[0] - root
-            draws = []
-            for key, row in zip(self.keys, delta):
-                gen = torch.Generator(device=row.device).manual_seed(seed(self.mode, key))
-                if self.mode == 'shuffle':
-                    draws.append(row[torch.randperm(len(row), device=row.device, generator=gen)])
-                else:
-                    noise = torch.randn(row.shape, device=row.device, generator=gen)
-                    noise = (noise - noise.mean()) / noise.std(unbiased=False).clamp_min(1e-8)
-                    draws.append(noise * row.std(unbiased=False))
-            total = root + torch.stack(draws)
-            # Artificial scores have no physical continuation depth.
+            # Sorting a random permutation by group produces a uniform within-group shuffle.
+            # Avoid Python loops over groups and leave invalid roots untouched.
+            random = []
+            for key in self.keys:
+                gen = torch.Generator(device=root.device).manual_seed(seed(self.mode, key))
+                random.append(torch.randn(root.size(1), device=root.device, generator=gen))
+            noise = torch.stack(random)
+            if self.mode in ('shuffle', 'shuffle_k'):
+                groups = torch.zeros_like(root, dtype=torch.long)
+                if self.mode == 'shuffle_k':
+                    if self.horizons is None:
+                        raise ValueError('missing final post-retry horizons')
+                    groups = self.horizons
+                groups = groups.masked_fill(~valid, -1)
+                order = noise.argsort(1)
+                src = order.gather(1, groups.gather(1, order).argsort(dim=1, stable=True))
+                dst = groups.argsort(dim=1, stable=True)
+                increment = torch.zeros_like(delta).scatter(1, dst, delta.gather(1, src))
+            else:
+                noise = center(noise)
+                sigma = mc.sqrt() if self.mode == 'mc_noise' else sd_d
+                increment = noise * (sigma / avg(noise.square()).sqrt().clamp_min(1e-8))[:, None]
+            total = root + torch.where(valid, increment, delta)
             selected_depths = torch.ones_like(depths[0])[..., None]
+
         i = torch.arange(len(root), device=root.device)
         slot = total.argmin(1)
-        self.stats = dict(
-            root_score=root[i, slot],
-            suffix_sd=(scores[0] - root).std(1, unbiased=False),
-            selected_score=total[i, slot],
-            mean_prefix=selected_depths[i, slot].float().mean(-1),
-            first_choice_changed=slot != root.argmin(1),
-        )
+        def rank(choice):
+            return 1 + (valid & (root < root[i, choice, None])).sum(1)
+        r = rank(slot)
+        stats.update(root_score=root[i, slot], root_rank=r,
+                     root_percentile=(r-1)/(n-1).clamp_min(1),
+                     single_rank=rank(scores[0].argmin(1)),
+                     selected_score=total[i, slot],
+                     mean_prefix=selected_depths[i, slot].float().mean(-1),
+                     first_choice_changed=slot != root.argmin(1))
+        if self.horizons is not None:
+            stats['selected_k'] = self.horizons[i, slot]
+        self.stats = stats
         return total, selected_depths[..., 0]
 
 
@@ -153,7 +206,7 @@ class FactorialAgent:
         predicted = z.new_full((len(z),), torch.nan)
         tau, p = predicted.clone(), predicted.clone()
         stats = {name: predicted.new_full(predicted.shape, torch.nan) for name in
-                 ('root_score','suffix_sd','selected_score','mean_prefix','first_choice_changed')} if self.mode else {}
+                 Continuations.fields} if self.mode else {}
         for idx in torch.where(need & ~snap)[0].split(32):
             if not len(idx):
                 continue

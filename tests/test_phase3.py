@@ -20,7 +20,7 @@ class Toy(torch.nn.Module):
 
 def test_runs_and_control_cost():
     runs = batch()
-    assert len(set(r.name for r in runs)) == len(runs) == 24
+    assert len(set(r.name for r in runs)) == len(runs) == 26
     assert [r.rows for r in runs if r.mode == 'mean8'] == [3168, 25344]
     assert len([r for r in runs if r.cross]) == 7
     assert runs[19].arm == runs[22].arm
@@ -80,3 +80,88 @@ def test_calibration_is_two_scalars():
         out = transform(model,mode,fit,'cpu')(z,z)
         torch.testing.assert_close(out['p_logit'],z[:,0]*s+b)
         torch.testing.assert_close(out['landing'],z)
+
+
+def test_horizon_shuffle_after_retries():
+    class Retry(Toy):
+        def sample(self,z,g,k,noise):
+            return z + k[:,None]
+    stream = proposal_stream(Retry(), [(8,), (5,)], minimum=4)
+    z = torch.zeros(2,64,1)
+    c = stream(z,z+30,0)
+    h = stream.horizons
+    torch.testing.assert_close(h[:,1:].float(),c[:,1:,0])
+    assert (h[:,0]==0).all()
+    controller = Continuations(None,[(8,), (5,)],4,'shuffle_k')
+    controller.horizons = h
+    controller.eligible = c[:,:,0]>=4
+    base = torch.full_like(h,100.).float()
+    d = -torch.arange(64.).expand_as(base)
+    total,_ = controller.reduce(base,[base+d],[base])
+    assert not torch.equal(total,base+d)
+    for i in range(2):
+        for k in range(9):
+            select = h[i]==k
+            torch.testing.assert_close((total-base)[i,select].sort().values,d[i,select].sort().values)
+
+
+def test_mc_uses_within_root_variance():
+    ctrl = Continuations(None,[1],0,'mc_noise')
+    root = torch.tensor([[22.,24.,34.,38.]])
+    fixed = torch.tensor([[5.,7.,2.,5.]])
+    total,_ = ctrl.reduce(root,[fixed]*8,[root]*8)
+    torch.testing.assert_close(total,root)
+    assert ctrl.stats['suffix_sd'].item()>0
+    draws = [fixed+i for i in range(8)]
+    total,_ = ctrl.reduce(root,draws,[root]*8)
+    torch.testing.assert_close((total-root).var(1,unbiased=False),torch.arange(8.).var()[None])
+    assert ctrl.stats['mean_min_agree'].item()
+    assert ctrl.stats['single_rank'].item()==3
+
+
+def test_shared_pool_excludes_both_tasks(tmp_path,monkeypatch):
+    import json
+    from scripts.phase3_pool import pool_report
+    from scripts.phase3 import checked_pool
+    m = dict(val_ids=list(range(6)),train_ids=[10],split_sha256='test')
+    nominal, cross = [[0,1],[0,1]], [[2],[0],[3],[1]]
+    meta = pool_report(m,nominal,cross)
+    assert meta['calibration_episodes']==[4,5]
+    monkeypatch.chdir(tmp_path)
+    p = tmp_path/'phase3'
+    p.mkdir()
+    for bad_id in [None,1,3,10]:
+        if bad_id is not None:
+            meta['calibration_episodes']=[bad_id]
+        (p/'pool.json').write_text(json.dumps(meta))
+        if bad_id is None:
+            checked_pool(cross,m,True)
+            checked_pool(nominal+[None,None],m,False)
+        else:
+            with pytest.raises(ValueError):
+                checked_pool(cross if bad_id!=1 else nominal+[None,None],m,bad_id!=1)
+
+
+def test_all_phase3_trace_shapes_and_counts():
+    import numpy as np
+    from leom.factorial import FactorialAgent
+    from leom.lowlevel import Window
+    from scripts.phase3_audit import continuation_summary
+    z = torch.zeros(3,1)
+    g = torch.tensor([[1.],[16.],[25.]])
+    for run in batch():
+        arm = run.arm
+        cfg = PlannerConfig(n_hops=arm.depth,samples=arm.width,iters=1,min_hop_dist=5,eps=10.21)
+        p = CommandPlanner(Toy(),lambda z,g:(z-g).norm(dim=-1),None,cfg,proposer=Toy())
+        mode = (run.mode or 'observe') if arm.width>1 else None
+        agent = FactorialAgent(arm,p,lambda w,c,noise:c,[(1,),(2,),(3,)],
+                               torch.full((3,2),0.5),mode=mode,horizon=run.horizon)
+        agent.reset(3,'cpu')
+        action = agent.act(Window.single(z,10),g,np.zeros(3,bool))
+        assert torch.isfinite(action).all()
+        assert p.om_rows==2*run.rows
+        if mode:
+            stats = {k:v.numpy()[None] for k,v in agent.record.items()}
+            summary = continuation_summary(stats,(0,stats['slot'][0]>=0))
+            assert summary['root_rank']['n']==2
+            assert ('sigma_mc' in summary)==(mode in ('mean8','mc_noise'))

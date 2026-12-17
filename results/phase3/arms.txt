@@ -8,7 +8,7 @@
 7 ens_96x1 ens_s96_k5_om_om 480 rows/search
 8 ens_96x8 ens_s96_k5_om_om 3168 rows/search
 9 ens_shuffle ens_s768_k5_om_om 3840 rows/search
-10 ens_noise ens_s768_k5_om_om 3840 rows/search
+10 ens_shuffle_k ens_s768_k5_om_om 3840 rows/search
 11 ens_cap4 ens_s768_k1_om_om 768 rows/search
 12 weight15 matched_s768_k5_om_om 3840 rows/search
 13 weight50 matched_s768_k5_om_om 3840 rows/search
@@ -22,3 +22,5 @@
 21 full_s64 matched_s64_k1_om_om 64 rows/search
 22 full_s768 matched_s768_k1_om_om 768 rows/search
 23 ens_768x8 ens_s768_k5_om_om 25344 rows/search
+24 full_k5 matched_s768_k5_om_om 3840 rows/search
+25 ens_mc_noise ens_s768_k5_om_om 25344 rows/search
