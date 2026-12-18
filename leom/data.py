@@ -118,7 +118,7 @@ def _digest(value):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def build_manifest(episodes, steps, task, dataset_id, revision, split_seed=0, frac=1., val_frac=.05):
+def build_manifest(episodes, steps, task, dataset_id, revision, split_seed=0, frac=1., val_frac=.05, *, cal_count=0):
     ep, step = np.asarray(episodes), np.asarray(steps)
     if ep.ndim != 1 or ep.shape != step.shape or any(x.dtype.kind not in 'iu' for x in (ep, step)):
         raise ValueError('expected aligned integer episode and step vectors')
@@ -135,13 +135,28 @@ def build_manifest(episodes, steps, task, dataset_id, revision, split_seed=0, fr
                 split_seed=split_seed, frac=float(frac), val_frac=float(val_frac),
                 train_ids=sp.train.tolist(), val_ids=sp.val.tolist(),
                 unused_ids=np.setdiff1d(ids, np.concatenate((sp.train, sp.val))).tolist())
+    if cal_count:
+        # Sample one per length stratum before subsampling. Preserve the
+        # legacy validation set and nest all fractions under the same holdout.
+        pool = np.setdiff1d(ids, sp.val)
+        if not 0 < cal_count < len(pool):
+            raise ValueError('calibration must leave at least one training episode')
+        rng = np.random.default_rng(split_seed)
+        order = rng.permutation(pool)
+        ordered = order[np.argsort(counts[np.searchsorted(ids, order)], kind='stable')]
+        cal = np.sort([rng.choice(bin_ids) for bin_ids in np.array_split(ordered, cal_count)])
+        available = order[~np.isin(order, cal)]
+        # Fraction refers to the original non-validation population.
+        n = min(len(sp.train), len(available))
+        data.update(schema_version=2, cal_count=int(cal_count), cal_ids=cal.tolist(),
+                    train_ids=np.sort(available[:n]).tolist(), unused_ids=np.sort(available[n:]).tolist())
     return dict(data, split_sha256=_digest(data))
 
 
 def read_manifest(source, *, split_seed=None, frac=None, val_frac=None, task=None, dataset_id=None):
     m = dict(source) if isinstance(source, dict) else json.loads(Path(source).read_text())
     digest = m.pop('split_sha256')
-    if m['schema_version'] != 1 or digest != _digest(m):
+    if m['schema_version'] not in (1,2) or digest != _digest(m):
         raise ValueError('invalid split manifest version or checksum')
     for key, requested in dict(split_seed=split_seed, frac=frac, val_frac=val_frac,
                                task=task, dataset_id=dataset_id).items():
@@ -152,7 +167,7 @@ def read_manifest(source, *, split_seed=None, frac=None, val_frac=None, task=Non
 
 def verify_population(m, ep, step):
     expected = build_manifest(ep, step, m['task'], m['dataset_id'], m['dataset_revision'],
-                              m['split_seed'], m['frac'], m['val_frac'])
+                              m['split_seed'], m['frac'], m['val_frac'], cal_count=m.get('cal_count', 0))
     if expected != m:
         raise ValueError('dataset population or partition differs from split manifest')
 
@@ -213,8 +228,10 @@ class LatentBuffer:
             if split_seed is not None and seed != split_seed:
                 raise ValueError('conflicting split seeds')
             split_seed = seed
-        if split not in ('all', 'train', 'val'):
+        if split not in ('all', 'train', 'val', 'cal'):
             raise ValueError('unknown split')
+        if split == 'cal' and manifest is None:
+            raise ValueError('calibration requires a three-way manifest')
         d = torch.load(path, map_location='cpu', weights_only=False)
         ep = d['episode'].numpy()
         if manifest is not None:
@@ -222,8 +239,8 @@ class LatentBuffer:
             if d.get('split_sha256') not in (None, m['split_sha256']):
                 raise ValueError('cache split hash mismatch')
             if d.get('partial_cache'):
-                missing = set(m['train_ids'] + m['val_ids'] + m['unused_ids']) - set(np.unique(ep))
-                if not np.isin(ep, m['train_ids'] + m['val_ids'] + m['unused_ids']).all():
+                missing = set(m['train_ids'] + m['val_ids'] + m['unused_ids'] + m.get('cal_ids', [])) - set(np.unique(ep))
+                if not np.isin(ep, m['train_ids'] + m['val_ids'] + m['unused_ids'] + m.get('cal_ids', [])).all():
                     raise ValueError('unknown cache episode')
                 warnings.warn(f'partial cache missing {len(missing)} episodes')
             else:
@@ -234,7 +251,12 @@ class LatentBuffer:
                 raise ValueError('cache requires its split manifest')
             sp = episode_split(ep, 1. if frac is None else frac, .05 if val_frac is None else val_frac,
                                0 if split_seed is None else split_seed)
-        keep = np.ones(len(ep), dtype=bool) if split == 'all' else np.isin(ep, getattr(sp, split))
+        if split == 'cal':
+            if not m.get('cal_ids'):
+                raise ValueError('calibration requires a three-way manifest')
+            keep = np.isin(ep, m['cal_ids'])
+        else:
+            keep = np.ones(len(ep), dtype=bool) if split == 'all' else np.isin(ep, getattr(sp, split))
         if not keep.any():
             raise ValueError(f'empty {split} split')
         k = torch.from_numpy(keep)

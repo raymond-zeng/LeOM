@@ -101,3 +101,23 @@ def test_partial_cache_and_legacy_seed(tmp_path):
     assert torch.equal(old.episode, LatentBuffer.load(cache, split_seed=17).episode)
     with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match='conflicting'):
         LatentBuffer.load(cache, seed=1, split_seed=0)
+
+
+def test_dedicated_calibration_nested_fractions(tmp_path):
+    ds = Reader()
+    def make(frac):
+        return build_manifest(ds.ep, ds.step, 'pusht', 'fixture', 'rev', frac=frac, cal_count=20)
+
+    full, low = make(1), make(.05)
+    assert full['val_ids'] == low['val_ids'] == episode_split(ds.ep).val.tolist()
+    assert full['cal_ids'] == low['cal_ids']
+    assert len(low['train_ids']) == 10
+    assert set(low['train_ids']) < set(full['train_ids'])
+    assert sorted(sum((low[k+'_ids'] for k in ['train','cal','val','unused']), [])) == ds.ids.tolist()
+    cache = tmp_path/'latents.pt'
+    encode_dataset(Encoder(), ds, cache, manifest=low, backbone_exposure='train_only')
+    for key in ('train','val','cal'):
+        buf = LatentBuffer.load(cache, split=key, manifest=low)
+        assert buf.episodes().tolist() == low[key+'_ids']
+    a, _, b, _ = cross_episode_pairs(ds, 100, 0, split='train', manifest=low, frac=.05)
+    assert set(a+b) <= set(low['train_ids'])

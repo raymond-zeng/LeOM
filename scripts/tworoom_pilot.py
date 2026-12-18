@@ -52,7 +52,53 @@ class RoomPolicy(FactorialPolicy):
             self.trace.setdefault(key, []).append(value.detach().cpu().clone())
 
 
-def main(name):
+class UtilityPolicy(RoomPolicy):
+    """Record the common initial decision and follow the physical trajectory."""
+    def get_action(self, info, **kw):
+        if self.t == 0:
+            self.xy, self.zs = [], []
+            envs = [e.unwrapped for e in self.env.envs]
+            self.targets = np.stack([e.target_position.numpy() for e in envs])
+            self.geometry = np.array([
+                [e.IMG_SIZE, e.BORDER_SIZE, e.WALL_CENTER, e.wall_axis, e.wall_thickness,
+                 float(e.variation_space['agent']['radius'].value.item()), e.num_doors,
+                 *e.door_positions.tolist(), *e.door_sizes.tolist()] for e in envs])
+        if self.t <= 40:
+            self.xy.append(np.stack([e.unwrapped.agent_position.numpy() for e in self.env.envs]))
+        return super().get_action(info, **kw)
+
+    @torch.no_grad()
+    def _record(self):
+        super()._record()
+        if self.t <= 40:
+            self.zs.append(self.window.last.cpu().numpy())
+        if self.t == 0:
+            self.first_command = self.agent.cmd.cpu().numpy()
+            self.goal_z = self.goal.cpu().numpy()
+            om = self.agent.planner.om
+            if om is not None:
+                self.pred = om(self.window.last, self.agent.cmd)['landing'].cpu().numpy()
+            else:
+                self.pred = np.full_like(self.first_command, np.nan)
+            if self.shared:
+                # Switch only when each lane next needs a command.
+                self.agent.arm = Arm(1, 1, 'flat', 'none', 'proposer')
+                self.agent.mode = None
+
+
+UTILITY = (['uniform','raw1','raw5','cal1','cal5','zero1','zero5']
+           + ['elite8_'+a for a in ('uniform','raw1','raw5')]
+           + ['shared_'+a for a in ('raw1','raw5','zero1','zero5')]
+           + ['elite8_zero1','elite8_zero5'])
+
+
+def main(name, *, utility=False):
+    tag = name
+    elite = 8 if name.startswith('elite8_') else 32
+    shared = name.startswith('shared_')
+    name = name.split('_')[-1]
+    budget = 225 if utility else 75
+    dest = Path('utility') if utility else OUT
     import stable_worldmodel as swm
     seed_all(0)
     task = TASKS['tworoom']
@@ -73,7 +119,7 @@ def main(name):
     provenance = dict(split=manifest['split_sha256'], calibration_ids=ids,
                       hashes={p: sha(p) for p in (HEADS, FM, OM, CACHE)}, eps=eps)
     ll = load_lewm(task['lewm'], 5, dev)
-    ctrl = PairedCEM(ll, horizon=4, samples=32, iters=2, elites=32)
+    ctrl = PairedCEM(ll, horizon=4, samples=32, iters=2, elites=elite)
     fit_path = OUT/'fit.json'
     if name == 'fit':
         seed_all(913)
@@ -98,30 +144,37 @@ def main(name):
     assert proposer.k_max == 8
     pc = PlannerConfig(search='learned', n_hops=arm.depth, samples=arm.width, iters=1,
                        T_max=8, eps=eps, p_direct=0., goal_snap=True, min_hop_dist=5.,
-                       w_fail=5., w_tau=1., w_dist=4.)
+                       w_fail=0. if name.startswith("zero") else 5., w_tau=1., w_dist=4.)
     planner = CommandPlanner(None if uniform else option.eval(), load_heads(HEADS, dev)[0]['hilbert'],
                              None, pc, proposer=proposer)
     agent = FactorialAgent(arm, planner, ctrl, list(zip(episodes, starts)),
                            torch.zeros((500, 2), device=dev), mode=None if uniform else 'observe')
-    policy = RoomPolicy(ll, agent, val.action_mean.cpu(), val.action_std.cpu(), dev, trace=True)
-    world = paired_world(swm)(task['env_name'], num_envs=500, image_shape=(224,224), max_episode_steps=150)
+    policy = (UtilityPolicy if utility else RoomPolicy)(ll, agent, val.action_mean.cpu(), val.action_std.cpu(), dev, trace=True)
+    policy.shared = shared
+    world = paired_world(swm)(task['env_name'], num_envs=500, image_shape=(224,224), max_episode_steps=budget*2)
     try:
         policy.set_world(world)
         world.set_policy(policy)
         res = world.evaluate(dataset=ds, episodes_idx=episodes, start_steps=starts, goal_offset=75,
-                             eval_budget=75, callables=task['callables'], reset_mode='wait')
+                             eval_budget=budget, callables=task['callables'], reset_mode='wait')
         success = np.asarray(res['episode_successes'], dtype=int)
         hops = policy.finish(success)
     finally:
         world.close()
     assert planner.om_rows == int((hops['slot'] >= 0).sum()) * arm.width * arm.depth
+    if utility:
+        assert policy.t == budget and len(policy.xy) == 41
+        np.savez_compressed(dest/f'{tag}_first.npz', xy=policy.xy, targets=policy.targets,
+                            geometry=policy.geometry, z=policy.zs, pred=policy.pred, goal=policy.goal_z,
+                            command=policy.first_command, hit=policy.hit_step)
     print(name, success.mean(), planner.om_rows)
-    np.savez_compressed(OUT/f'{name}.npz', **hops)
-    with (OUT/f'{name}.json').open('x') as f:
-        json.dump(dict(name=name, provenance=provenance, episodes=episodes, starts=starts,
+    np.savez_compressed(dest/f'{tag}.npz', **hops)
+    with (dest/f'{tag}.json').open('x') as f:
+        json.dump(dict(name=tag, provenance=provenance, episodes=episodes, starts=starts,
                        success=success.tolist(), rows=planner.om_rows,
                        fit=sha(fit_path) if name.startswith('cal') else None), f)
 
 
 if __name__ == '__main__':
-    main(ARMS[int(sys.argv[1])])
+    utility = '--utility' in sys.argv
+    main((UTILITY if utility else ARMS)[int(sys.argv[1])], utility=utility)

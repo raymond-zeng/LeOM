@@ -1,7 +1,7 @@
 """Run one preregistered PushT factorial arm, or print the matrix with --list."""
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import numpy as np
@@ -58,10 +58,16 @@ def main():
     phase.add_argument('--phase2', action='store_true')
     phase.add_argument('--phase3', action='store_true')
     parser.add_argument('--split-manifest', default='splits/pusht-v1.json')
+    parser.add_argument('--plan-seed', type=int, default=0)
     parser.add_argument('--output', type=Path, default=None)
     args = parser.parse_args()
     arms = phase2.batch() if args.phase2 else [('', a) for a in matrix()]
     runs = phase3.batch()
+    if args.phase3:
+        for original, name, changes in [('cross_single', 'cross_zero', dict(weight=0.)),
+                                         ('full_k5', 'raw_k5', dict(transform='raw'))]:
+            base = next(r for r in runs if r.name == original)
+            runs.append(replace(base, name=name, **changes))
     if args.fit_cross and not args.phase3:
         parser.error('--fit-cross requires --phase3')
     if args.phase3:
@@ -183,6 +189,8 @@ def main():
     if arm.terminal == 'retrieve':
         planner.retrieve = phase2.retrieval(cohort['latents'], manifest, dev)
     keys = list(zip(episodes, starts, goal_episodes, goal_starts)) if cross else list(zip(episodes, starts))
+    if args.plan_seed:
+        keys = [(*key, 'plan', args.plan_seed) for key in keys]
     agent = FactorialAgent(arm, planner, ctrl, keys, coeff,
                            mode=(run.mode or "observe") if run and arm.width > 1 else None, horizon=run.horizon if run else 8)
     policy = FactorialPolicy(ll, agent, cache['action_mean'], cache['action_std'], dev, trace=True)
@@ -213,6 +221,7 @@ def main():
     np.savez_compressed(output / 'hops.npz', **hops)
     summary = dict(
         arm=asdict(arm), run=asdict(run) if run else None,
+        plan_seed=args.plan_seed, gpu=torch.cuda.get_device_name(dev),
         group=group, goal_episodes=goal_episodes, goal_starts=goal_starts,
         calibration=calibration, subgoal=subgoal,
         cfg=dict(asdict(cfg), u_max=None, score=arm.terminal),

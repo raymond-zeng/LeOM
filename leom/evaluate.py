@@ -219,7 +219,7 @@ def eval_starts(dataset, n, goal_offset, seed, split='val', val_frac=0.05, frac=
 
     if split in ('val', 'train'):
         sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=split_seed)
-        target_ids = set(sp.val if split == 'val' else sp.train)
+        target_ids = m[split+'_ids'] if manifest is not None else getattr(sp, split)
         in_split = np.isin(ep, list(target_ids))
         valid = np.nonzero(in_split & (step <= length[inv] - goal_offset - 1))[0]
     else:
@@ -245,7 +245,8 @@ def cross_episode_pairs(dataset, n, seed, split='val', val_frac=0.05, frac=1.0, 
     np.maximum.at(length, inv, step + 1)
     if split in ('val', 'train'):
         sp = episode_split(ids, frac=frac, val_frac=val_frac, seed=split_seed)
-        pool_mask = np.isin(ep, list(sp.val if split == 'val' else sp.train))
+        target_ids = read_manifest(manifest)[split+'_ids'] if manifest is not None else getattr(sp, split)
+        pool_mask = np.isin(ep, target_ids)
     else:
         pool_mask = np.ones(len(ep), dtype=bool)
     pool_idx = np.nonzero(pool_mask & (step <= length[inv] - min_rem - 1))[0]

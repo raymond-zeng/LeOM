@@ -1,6 +1,8 @@
 # Phase 3 results • PushT
 
-**Calibration helped at depth five. It did not prevent the one-hop decline under wider search.** The calibrated single model reached 75.8% on nominal PushT and 30.4% on cross-episode goals. The strongest evidence for a benefit over flat Flow comes from the cross-episode cohort. The advantage over simple subgoal sampling remains uncertain.
+> **Follow-up on matched GPUs.** The [proposal-seed audit](../utility/README.md#pusht-interventions-and-sensitivity) revises the historical +4.0 pp calibration result to +1.6 pp for seed zero and +0.73 pp [−0.43, 1.91] across three proposal seeds. The original raw and calibrated arms used different GPU models. The tables below preserve the original runs.
+
+**In the original comparison, calibration helped at depth five. It did not prevent the one-hop decline under wider search.** The calibrated single model reached 75.8% on nominal PushT and 30.4% on cross-episode goals. The strongest evidence for a benefit over flat Flow comes from the cross-episode cohort. The advantage over simple subgoal sampling remains uncertain.
 
 ![Phase 3 results](phase3.png)
 
