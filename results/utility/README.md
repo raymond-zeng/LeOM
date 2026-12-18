@@ -71,7 +71,7 @@ For 126 non-direct M8 commands from 74 anchors with both outcomes across draws, 
 
 On 1,000 cross-episode pairs, K=5 with no penalty reached 29.1% versus 29.9% raw on L40S, a paired −0.8 pp [−4.71, 3.00]. Completed non-snap timeouts increased from 6.31% to 8.86%, and mean duration from 8.79 to 9.72 primitive steps. Relative to uniform the zero-penalty advantage was +2.9 [−1.50, 7.24]. The A100 sensitivity run reached 29.5%. The archived 30.4% calibrated result used A100. [Cross-episode audit](cross_summary.json)
 
-The nominal matched-hardware check varies proposal draws at K=5 and holds training, ordered starts and controller noise fixed. The archived raw K=5 reference ran on A100 under an earlier runner, while the calibrated reference ran on L40S. Raw K=1 also ran on A100. The following primary comparisons all use L40S. We cannot isolate hardware from runner changes in the historical comparison.
+The nominal matched-hardware check varies proposal draws at K=5 and holds training, ordered starts and controller noise fixed. The archived raw K=5 reference ran on A100 under an earlier runner, while the calibrated reference ran on L40S. Raw K=1 also ran on A100. The following primary comparisons all use L40S. The [subsequent hardware audit](../preflight/README.md#separating-the-hardware-and-runner-changes) recovered the entire 2.4 pp shift for the raw K=5 single by running the archived runner on L40S. Switching runners there yielded zero further changes across 1,000 starts.
 
 | Proposal seed | Raw K=5 | Calibrated K=5 | Paired gain in pp [95% CI] |
 |---|---:|---:|---:|

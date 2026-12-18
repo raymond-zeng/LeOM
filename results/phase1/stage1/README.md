@@ -1,5 +1,7 @@
 # PushT Stage 1 • 18-arm closed-loop factorial
 
+> **Matched-GPU correction.** The [Stage 1 replay](../../preflight/README.md#stage-1-hardware-and-runner-audit) revises the historical +4.1 pp ensemble gap to +1.7 pp at proposal seed zero and +1.83 pp [0.40, 3.26] across three proposal seeds. The matched single used an A100 in the original array and the ensemble used an L40S. The original results below are preserved for provenance.
+
 **The uniform proposer reached 73.8% without option search. The M1-adapted five-hop planner reached 73.5%.** The M8 ensemble reached 75.9%, the highest observed rate. Its advantage over the matched single model was +4.1 percentage points [1.57, 6.71]. Its advantage over the uniform proposer was +2.1 [−0.64, 4.88]. This is evidence for a stronger ensemble under wide recursive search, with substantial uncertainty over whether search earns its cost on this task.
 
 ![Search width, direct selection and paired differences](stage1.png)
